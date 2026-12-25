@@ -449,8 +449,13 @@ function buildDialogueClause(
   const strictVerbatimRule =
     'Only the exact scripted words inside the <d> tags are spoken with clear, intelligible pronunciation; every speaker keeps their lips closed and maintains complete vocal silence before, between, and after those exact words, with zero improvised dialogue, filler syllables, or mumbling.';
 
+  const multiVoiceRule =
+    spokenSpeakerNumbers.size >= 2
+      ? ' Each speaker uses exclusively their own assigned voice reference with distinct pitch and timbre; never blend, swap, or carry one speaker’s voice onto another speaker.'
+      : '';
+
   return {
-    clause: ` ${segments.join(' ')} ${strictVerbatimRule}`,
+    clause: ` ${segments.join(' ')}${multiVoiceRule} ${strictVerbatimRule}`,
     hasDialogue: true,
     spokenSpeakerNumbers,
   };
@@ -577,6 +582,7 @@ export function buildH3FinalPrompt(
     .filter(Boolean);
 
   const subjects: string[] = [];
+  const audioDefs: string[] = [];
   const retention: string[] = [];
 
   for (let i = 0; i < nRefs; i++) {
@@ -592,14 +598,25 @@ export function buildH3FinalPrompt(
 
   for (const binding of audioBindings) {
     const { audioNum, targetSubjectNum } = binding;
+    const targetLabel = refNames[targetSubjectNum - 1];
+    const subjectRef = targetLabel
+      ? `<Subject ${targetSubjectNum}> (${targetLabel})`
+      : `<Subject ${targetSubjectNum}>`;
     const speakerSpeaks = hasDialogue && spokenSpeakerNumbers.has(targetSubjectNum);
+
     if (speakerSpeaks) {
+      audioDefs.push(
+        `<Audio ${audioNum}> is the exclusive voice-timbre reference for ${subjectRef}, defining only ${subjectRef}'s unique vocal identity, pitch, and texture.`
+      );
       retention.push(
-        `<Audio ${audioNum}>: reference - transfer strictly the voice timbre, pitch, and cadence to <Subject ${targetSubjectNum}>; do not copy any spoken words, phrases, or background audio from <Audio ${audioNum}>.`
+        `<Audio ${audioNum}>: reference - transfer strictly the voice timbre, pitch, and cadence to ${subjectRef} ONLY (never to any other speaker); do not copy any spoken words, phrases, or background audio from <Audio ${audioNum}>.`
       );
     } else {
+      audioDefs.push(
+        `<Audio ${audioNum}> is an inactive reference track paired with ${subjectRef} (no dialogue scripted).`
+      );
       retention.push(
-        `<Audio ${audioNum}>: silent_reference - no spoken lines are scripted for <Subject ${targetSubjectNum}>; keep <Subject ${targetSubjectNum}> vocally silent and do not emit any words from <Audio ${audioNum}>.`
+        `<Audio ${audioNum}>: silent_reference - no spoken lines are scripted for ${subjectRef}; keep ${subjectRef} vocally silent and do not emit any words from <Audio ${audioNum}>.`
       );
     }
   }
@@ -615,6 +632,7 @@ export function buildH3FinalPrompt(
     ...anchors,
     'subject_definitions:',
     ...subjects,
+    ...audioDefs,
     'summary:',
     `${taskTag} ${sceneWithDot} ${summaryDirective}`.trim(),
     'retention_analysis:',

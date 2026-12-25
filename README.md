@@ -1,0 +1,83 @@
+# H3 Video Studio
+
+Web studio for composing, queuing, monitoring, and archiving **MiniMax H3** video generations across either a **Gradio / Kaggle (`run_h3.py`)** endpoint or **Pruna AI (`https://api.pruna.ai`)**.
+
+## Features
+
+- **Structured H3 Prompt Builder** (`src/lib/h3PromptBuilder.ts`): Auto-builds full MiniMax H3 prompts client-side (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with frame anchors (`<Picture N>`), character tags (`<Subject N>`), voice bindings (`<Audio N>`), and verbatim dialogue tags (`<d>[Language] ...</d>`).
+- **Dialogue Editor & Camera/Action Presets**: Multi-speaker dialogue editor with delivery cues and strict verbatim bounds to prevent unscripted speech, plus 20 one-click camera movement and physical action prompt snippets.
+- **Character Library**: Save reusable character profiles (portrait image + optional reference voice clip) on the server (`/characters`), then attach paired `Ref N + Voice N` slots in one click.
+- **Dual API Endpoints**:
+  - **Gradio / Kaggle H3**: Connects directly to a Cloudflare-tunneled `run_h3.py` Gradio server with live `/aiq_progress` polling, LoRA metadata lookups, and stop/resume support.
+  - **Pruna AI (`api.pruna.ai`)**: Server-proxied integration supporting `p-video-2-pro`, `p-video-2-pro-reference`, and `p-video-2` with automatic model switching whenever reference images or voices are attached.
+- **Queue, Monitor & Video Archive**: Sequential job queue, live playback, last/current frame snapshot to Start frame, and server-side `/videos` archive with metadata and thumbnails.
+
+## Getting Started (Express / Node.js)
+
+1. Install dependencies:
+   ```bash
+   npm install
+   ```
+2. Copy `.env.example` to `.env` and configure your server-side Pruna API key if using the Pruna AI endpoint:
+   ```env
+   PRUNA_API_KEY="your_pruna_api_key"
+   ```
+   > **Security:** `PRUNA_API_KEY` is read strictly on the server (`server.ts` or `public/api/pruna.php`). Never expose it in client-side code or `VITE_` variables.
+3. Run the development server (port `3000`):
+   ```bash
+   npm run dev
+   ```
+4. Build and lint:
+   ```bash
+   npm run build
+   npm run lint
+   ```
+
+## PHP Shared Hosting Deployment
+
+The `public/api/` directory provides drop-in PHP equivalents for shared hosting environments (without Node.js):
+
+- `public/api/pruna.php` — Proxy for Pruna AI health checks, `/v1/files` uploads, `/v1/predictions`, status polling, and authenticated video delivery streaming.
+- `public/api/characters.php` — Server-side character asset and metadata storage.
+- `public/api/videos.php` — Server-side `/videos` archive listing, saving, and Pruna/remote video pulling.
+- `public/api/fetch-media.php` — Server-side media URL fetcher with SSRF checks.
+
+For PHP hosting, place `PRUNA_API_KEY` in the server environment or in `.env` above/inside the web root, and ensure PHP `cURL` is enabled with adequate request limits:
+
+```ini
+post_max_size = 64M
+upload_max_filesize = 48M
+memory_limit = 256M
+```
+
+## Pruna AI Notes & Troubleshooting
+
+- **Reference images & voices auto-routing**: When you attach any character reference image or voice clip, the studio automatically routes the request to `p-video-2-pro-reference` even if `p-video-2-pro` or `p-video-2` was selected, so references and voice clips are never silently skipped.
+- **Voice-only clips**: `p-video-2-pro-reference` requires at least one visual image (a reference image or start frame). Attach a character portrait or start frame alongside voice audio.
+- **H3 prompt passthrough**: Every submission goes through `ensurePrunaH3Prompt()` so prompts are always sent in H3 structure, with `prompt_upsampler: "off"` on `p-video-2-pro` and `p-video-2-pro-reference`.
+- **Start/end keyframe caveat**: On `p-video-2-pro-reference`, supplying `first_frame_image` or `last_frame_image` causes Pruna's backend to run its `turbo` prompt upsampler even when `prompt_upsampler: "off"` is sent. Remove keyframes if you need strict verbatim H3 prompt and scripted `<d>` dialogue behavior.
+- **Upload limits**: Up to **9 images total** (including start/end frames, max **20 MB** each) and up to **3 audio clips** (max **45 MB** via the proxy, **15 seconds combined**).
+- **Audio MIME & 15s combined auto-trim**: Non-standard audio MIME types (such as `audio/x-wav`) are normalized to canonical types (`audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/flac`) on both client and server. When combined voice clip length exceeds Pruna's 15-second limit (for example, two 10s character clips), the client automatically trims the uploaded copies proportionally to fit within **13.5 seconds** as clean 16-bit PCM mono `audio/wav` (with a pure-JS WAV fallback) without modifying your saved character files.
+- **Multi-speaker voice isolation**: Every `<Audio N>` is declared inside `subject_definitions:` with its paired character name, isolated in `retention_analysis:` so voices do not bleed or swap between speakers, and paired with a duration warning when 2+ lines are squeezed into a clip shorter than 8 seconds.
+- **Dialogue required for voice references**: If voice clips are attached with no scripted dialogue lines, H3 marks them as `silent_reference`. Add lines in the **Dialogue Editor** so H3 speaks in the referenced voice timbre.
+- **Large upload errors on PHP**: If PHP returns `413` mentioning `post_max_size`, compress the image/audio or raise `post_max_size` in your PHP configuration.
+- **Proxy diagnostics**: The Monitor log displays each uploaded file ID, image/audio counts, active model, and H3 prompt mode. Server logs print concise non-secret summaries (`[pruna/files]` and `[pruna/predictions]`) without logging API keys, base64 payloads, or prompt text.
+
+## Project Structure
+
+```text
+├── server.ts                  # Express server, Vite middleware, /api/* proxies
+├── public/api/                # Drop-in PHP equivalents for shared hosting
+├── src/
+│   ├── App.tsx                # Workspace state, polling, queue, endpoint routing
+│   ├── types.ts               # Shared TypeScript interfaces
+│   ├── components/            # Composer, Monitor, Characters, Library, Schema, Endpoint modal
+│   └── lib/
+│       ├── h3PromptBuilder.ts # Client-side H3 prompt & dialogue builder
+│       ├── prunaClient.ts     # Pruna AI upload, H3 prompt enforcement, payload mapping
+│       ├── gradioClient.ts    # Gradio / run_h3.py API client
+│       ├── characterStore.ts  # Server-synced character profiles
+│       └── serverVideos.ts    # /videos archive client
+├── characters/                # Stored character metadata & media assets
+└── videos/                    # Archived MP4s, thumbnails, and metadata
+```

@@ -119,6 +119,77 @@ function assertPublicHttpUrl(string $rawUrl): string {
     return $trimmed;
 }
 
+function getPrunaApiKeyForPull(): string {
+    $candidates = [
+        getenv('PRUNA_API_KEY') ?: '',
+        $_ENV['PRUNA_API_KEY'] ?? '',
+        $_SERVER['PRUNA_API_KEY'] ?? '',
+    ];
+    foreach ($candidates as $val) {
+        $trimmed = trim((string)$val);
+        if ($trimmed !== '' && $trimmed !== 'MY_PRUNA_API_KEY') {
+            return $trimmed;
+        }
+    }
+    foreach ([dirname(__DIR__, 2) . '/.env', dirname(__DIR__) . '/.env'] as $envPath) {
+        if (!is_file($envPath) || !is_readable($envPath)) {
+            continue;
+        }
+        $lines = @file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (!is_array($lines)) {
+            continue;
+        }
+        foreach ($lines as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '' || str_starts_with($trimmed, '#')) {
+                continue;
+            }
+            $eqPos = strpos($trimmed, '=');
+            if ($eqPos === false) {
+                continue;
+            }
+            if (trim(substr($trimmed, 0, $eqPos)) !== 'PRUNA_API_KEY') {
+                continue;
+            }
+            $val = trim(substr($trimmed, $eqPos + 1));
+            if (
+                (str_starts_with($val, '"') && str_ends_with($val, '"')) ||
+                (str_starts_with($val, "'") && str_ends_with($val, "'"))
+            ) {
+                $val = trim(substr($val, 1, -1));
+            }
+            if ($val !== '' && $val !== 'MY_PRUNA_API_KEY') {
+                return $val;
+            }
+        }
+    }
+    return '';
+}
+
+function unwrapPrunaPullUrl(string $rawUrl): string {
+    $parts = @parse_url(trim($rawUrl));
+    if (!is_array($parts)) {
+        return $rawUrl;
+    }
+    $path = (string)($parts['path'] ?? '');
+    if (str_ends_with($path, '/api/pruna/delivery') || str_ends_with($path, '/api/pruna.php')) {
+        $query = [];
+        parse_str((string)($parts['query'] ?? ''), $query);
+        $inner = trim((string)($query['url'] ?? ''));
+        $innerParts = @parse_url($inner);
+        if (
+            is_array($innerParts) &&
+            strtolower((string)($innerParts['scheme'] ?? '')) === 'https' &&
+            strtolower((string)($innerParts['host'] ?? '')) === 'api.pruna.ai' &&
+            empty($innerParts['port']) &&
+            str_starts_with((string)($innerParts['path'] ?? ''), '/v1/predictions/delivery/')
+        ) {
+            return $inner;
+        }
+    }
+    return $rawUrl;
+}
+
 function sanitizeVideoFilename(string $rawName, string $fallbackExt = '.mp4'): string {
     $base = basename(str_replace('\\', '/', $rawName));
     $base = preg_replace('/[?#].*$/', '', $base) ?? '';
@@ -248,6 +319,18 @@ function downloadRemoteVideo(string $rawUrl, string $destPath): array {
             }
             $headers = [];
             $abortedBySize = false;
+            $reqHeaders = ['Accept: video/*,*/*;q=0.4'];
+            $urlParts = @parse_url($currentUrl);
+            if (
+                is_array($urlParts) &&
+                strtolower((string)($urlParts['scheme'] ?? '')) === 'https' &&
+                strtolower((string)($urlParts['host'] ?? '')) === 'api.pruna.ai'
+            ) {
+                $prunaKey = getPrunaApiKeyForPull();
+                if ($prunaKey !== '') {
+                    $reqHeaders[] = 'apikey: ' . $prunaKey;
+                }
+            }
             $ch = curl_init($currentUrl);
             curl_setopt_array($ch, [
                 CURLOPT_FILE => $fp,
@@ -257,7 +340,7 @@ function downloadRemoteVideo(string $rawUrl, string $destPath): array {
                 CURLOPT_CONNECTTIMEOUT => 15,
                 CURLOPT_TIMEOUT => 180,
                 CURLOPT_USERAGENT => 'H3-Studio-VideoPuller/1.0',
-                CURLOPT_HTTPHEADER => ['Accept: video/*,*/*;q=0.4'],
+                CURLOPT_HTTPHEADER => $reqHeaders,
                 CURLOPT_NOPROGRESS => false,
                 CURLOPT_PROGRESSFUNCTION => static function ($res, $dlTotal, $dlNow) use (&$abortedBySize): int {
                     if ($dlTotal > H3_MAX_VIDEO_BYTES || $dlNow > H3_MAX_VIDEO_BYTES) {
@@ -454,7 +537,7 @@ if ($method === 'POST') {
     }
 
     // Default action: pull completed video into server /videos folder
-    $remoteUrl = trim((string)($body['url'] ?? ''));
+    $remoteUrl = unwrapPrunaPullUrl(trim((string)($body['url'] ?? '')));
     if ($remoteUrl === '') {
         jsonResponse(400, ['error' => 'Missing video url.']);
     }

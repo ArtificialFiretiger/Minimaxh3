@@ -1,9 +1,49 @@
-import type { ExamplePrompt, GenerationParams, GradioApiEndpointSpec, LoraMeta } from '../types';
+import type {
+  ExamplePrompt,
+  GenerationParams,
+  GradioApiEndpointSpec,
+  LoraMeta,
+  PrunaModelChoice,
+} from '../types';
 
 export const DEFAULT_ENDPOINT_URL = 'https://mutual-take-off-frequently.trycloudflare.com';
+export const PRUNA_ENDPOINT_URL = 'https://api.pruna.ai';
+
+export const PRUNA_MODELS: Array<{
+  value: PrunaModelChoice;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'auto',
+    label: 'Auto (H3 Pro / H3 Pro Reference)',
+    description:
+      'Automatically uses p-video-2-pro-reference when character references or voices are attached, otherwise p-video-2-pro.',
+  },
+  {
+    value: 'p-video-2-pro',
+    label: 'p-video-2-pro (MiniMax H3 Pro)',
+    description:
+      'Text-to-video and first/last keyframe generation (5–15 s). Auto-switches to reference model if refs/voices are attached.',
+  },
+  {
+    value: 'p-video-2-pro-reference',
+    label: 'p-video-2-pro-reference (H3 Pro Reference)',
+    description:
+      'Character image references (up to 9, max 20 MB each) + voice audio (up to 3) + optional keyframes.',
+  },
+  {
+    value: 'p-video-2',
+    label: 'p-video-2 (Pruna P-Video 2)',
+    description:
+      'Fast Pruna P-Video 2 generation (720p/1080p). Auto-switches to reference model if refs/voices are attached.',
+  },
+];
 
 export const STORAGE_KEYS = {
   endpointUrl: 'h3studio.endpointUrl',
+  endpointProvider: 'h3studio.endpointProvider',
+  prunaModel: 'h3studio.prunaModel',
   jobs: 'h3studio.jobs',
   draftParams: 'h3studio.draftParams',
 } as const;

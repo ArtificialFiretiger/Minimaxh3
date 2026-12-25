@@ -1,18 +1,36 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, X, AlertCircle } from 'lucide-react';
-import type { ConnectionInfo } from '../types';
-import { DEFAULT_ENDPOINT_URL } from '../lib/gradioConfig';
+import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
+import type { ApiProvider, ConnectionInfo, PrunaModelChoice } from '../types';
+import {
+  DEFAULT_ENDPOINT_URL,
+  PRUNA_ENDPOINT_URL,
+  PRUNA_MODELS,
+} from '../lib/gradioConfig';
 import { checkConnection, normalizeBaseUrl } from '../lib/gradioClient';
+import { checkPrunaConnection } from '../lib/prunaClient';
 
 interface EndpointModalProps {
   open: boolean;
   connection: ConnectionInfo;
   onClose: () => void;
-  onSaveUrl: (url: string) => void;
+  onSaveEndpoint: (config: {
+    provider: ApiProvider;
+    baseUrl: string;
+    prunaModel: PrunaModelChoice;
+  }) => void;
 }
 
-export function EndpointModal({ open, connection, onClose, onSaveUrl }: EndpointModalProps) {
-  const [draftUrl, setDraftUrl] = useState(connection.baseUrl);
+export function EndpointModal({
+  open,
+  connection,
+  onClose,
+  onSaveEndpoint,
+}: EndpointModalProps) {
+  const [draftProvider, setDraftProvider] = useState<ApiProvider>(connection.provider);
+  const [draftUrl, setDraftUrl] = useState(
+    connection.provider === 'gradio' ? connection.baseUrl : DEFAULT_ENDPOINT_URL
+  );
+  const [draftPrunaModel, setDraftPrunaModel] = useState<PrunaModelChoice>(connection.prunaModel);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -21,27 +39,44 @@ export function EndpointModal({ open, connection, onClose, onSaveUrl }: Endpoint
 
   useEffect(() => {
     if (open) {
-      setDraftUrl(connection.baseUrl);
+      setDraftProvider(connection.provider);
+      setDraftUrl(
+        connection.provider === 'gradio'
+          ? connection.baseUrl || DEFAULT_ENDPOINT_URL
+          : DEFAULT_ENDPOINT_URL
+      );
+      setDraftPrunaModel(connection.prunaModel || 'auto');
       setTestResult(null);
     }
-  }, [open, connection.baseUrl]);
+  }, [open, connection.provider, connection.baseUrl, connection.prunaModel]);
 
   if (!open) return null;
 
+  const selectedModelMeta =
+    PRUNA_MODELS.find((m) => m.value === draftPrunaModel) ?? PRUNA_MODELS[0];
+
   const handleTest = async () => {
-    const clean = normalizeBaseUrl(draftUrl);
-    if (!clean) {
-      setTestResult({ ok: false, message: 'Enter a valid http(s) URL.' });
-      return;
-    }
     setTesting(true);
     setTestResult(null);
     try {
-      const info = await checkConnection(clean);
-      setTestResult({
-        ok: true,
-        message: `Connected in ${info.latencyMs} ms · ${info.endpointCount} endpoints discovered.`,
-      });
+      if (draftProvider === 'pruna') {
+        const res = await checkPrunaConnection();
+        setTestResult({
+          ok: true,
+          message: `Connected to Pruna AI (api.pruna.ai) in ${res.latencyMs} ms · Server API key verified.`,
+        });
+      } else {
+        const clean = normalizeBaseUrl(draftUrl);
+        if (!clean) {
+          setTestResult({ ok: false, message: 'Enter a valid http(s) URL.' });
+          return;
+        }
+        const info = await checkConnection(clean);
+        setTestResult({
+          ok: true,
+          message: `Connected in ${info.latencyMs} ms · ${info.endpointCount} Gradio endpoints discovered.`,
+        });
+      }
     } catch (err) {
       setTestResult({
         ok: false,
@@ -54,9 +89,23 @@ export function EndpointModal({ open, connection, onClose, onSaveUrl }: Endpoint
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (draftProvider === 'pruna') {
+      onSaveEndpoint({
+        provider: 'pruna',
+        baseUrl: PRUNA_ENDPOINT_URL,
+        prunaModel: draftPrunaModel,
+      });
+      onClose();
+      return;
+    }
+
     const clean = normalizeBaseUrl(draftUrl);
     if (!clean) return;
-    onSaveUrl(clean);
+    onSaveEndpoint({
+      provider: 'gradio',
+      baseUrl: clean,
+      prunaModel: draftPrunaModel,
+    });
     onClose();
   };
 
@@ -74,7 +123,7 @@ export function EndpointModal({ open, connection, onClose, onSaveUrl }: Endpoint
       >
         <div className="flex items-center justify-between border-b border-[#222732] px-5 py-4">
           <h2 id="endpoint-dialog-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
-            Gradio Endpoint
+            API Endpoint
           </h2>
           <button
             type="button"
@@ -87,23 +136,105 @@ export function EndpointModal({ open, connection, onClose, onSaveUrl }: Endpoint
         </div>
 
         <form onSubmit={handleSave} className="p-5 space-y-4">
+          {/* Provider Switcher */}
           <div className="space-y-1.5">
-            <label htmlFor="endpoint-url-input" className="block text-xs font-medium text-[#C4CBD8]">
-              Server base URL
-            </label>
-            <input
-              id="endpoint-url-input"
-              type="url"
-              value={draftUrl}
-              onChange={(e) => setDraftUrl(e.target.value)}
-              placeholder={DEFAULT_ENDPOINT_URL}
-              className="h-10 w-full rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
-            />
-            <p className="text-[11px] text-[#6E7789]">
-              Query parameters like <span className="font-mono">?view=api</span> are stripped automatically.
-              Update this if your Cloudflare tunnel restarts with a new URL.
-            </p>
+            <span className="block text-xs font-medium text-[#C4CBD8]">API Provider</span>
+            <div className="grid grid-cols-2 gap-2 rounded-md border border-[#222732] bg-[#0B0D10] p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftProvider('gradio');
+                  setTestResult(null);
+                }}
+                className={`rounded-sm px-3 py-2 text-left transition-colors ${
+                  draftProvider === 'gradio'
+                    ? 'bg-[#1D2330] text-[#F1F3F7] ring-1 ring-[#E59F3D]/60'
+                    : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
+                }`}
+              >
+                <span className="block text-xs font-semibold">Gradio / Kaggle H3</span>
+                <span className="block text-[10px] text-[#6E7789]">Cloudflare tunnel URL</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftProvider('pruna');
+                  setTestResult(null);
+                }}
+                className={`rounded-sm px-3 py-2 text-left transition-colors ${
+                  draftProvider === 'pruna'
+                    ? 'bg-[#1D2330] text-[#F1F3F7] ring-1 ring-[#E59F3D]/60'
+                    : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
+                }`}
+              >
+                <span className="block text-xs font-semibold">Pruna AI</span>
+                <span className="block font-mono text-[10px] text-[#6E7789]">api.pruna.ai</span>
+              </button>
+            </div>
           </div>
+
+          {draftProvider === 'gradio' ? (
+            <div className="space-y-1.5">
+              <label htmlFor="endpoint-url-input" className="block text-xs font-medium text-[#C4CBD8]">
+                Gradio server base URL
+              </label>
+              <input
+                id="endpoint-url-input"
+                type="url"
+                value={draftUrl}
+                onChange={(e) => setDraftUrl(e.target.value)}
+                placeholder={DEFAULT_ENDPOINT_URL}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              />
+              <p className="text-[11px] text-[#6E7789]">
+                Query parameters like <span className="font-mono">?view=api</span> are stripped automatically.
+                Update this if your Cloudflare tunnel restarts with a new URL.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#C4CBD8]">Pruna API endpoint</label>
+                <div className="flex h-10 items-center justify-between rounded-md border border-[#222732] bg-[#0B0D10] px-3 font-mono text-xs text-[#C4CBD8]">
+                  <span>{PRUNA_ENDPOINT_URL}</span>
+                  <span className="text-[10px] uppercase tracking-wider text-[#6E7789]">
+                    Server proxy
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="pruna-model-select" className="block text-xs font-medium text-[#C4CBD8]">
+                  Pruna model
+                </label>
+                <select
+                  id="pruna-model-select"
+                  value={draftPrunaModel}
+                  onChange={(e) => setDraftPrunaModel(e.target.value as PrunaModelChoice)}
+                  className="h-10 w-full rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 text-xs text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                >
+                  {PRUNA_MODELS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#6E7789] leading-relaxed">
+                  {selectedModelMeta.description}
+                </p>
+              </div>
+
+              <div className="flex items-start gap-2 rounded-md border border-[#222732] bg-[#0B0D10] px-3 py-2.5 text-[11px] text-[#9BA3B4]">
+                <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#E59F3D]" aria-hidden="true" />
+                <span className="leading-relaxed">
+                  Authentication uses the server-side <span className="font-mono text-[#F1F3F7]">PRUNA_API_KEY</span>{' '}
+                  environment variable in <span className="font-mono">.env</span>. All uploads, jobs, and video
+                  streams stay routed through the server.
+                </span>
+              </div>
+            </div>
+          )}
 
           {testResult && (
             <div
@@ -123,16 +254,22 @@ export function EndpointModal({ open, connection, onClose, onSaveUrl }: Endpoint
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#222732]">
-            <button
-              type="button"
-              onClick={() => {
-                setDraftUrl(DEFAULT_ENDPOINT_URL);
-                setTestResult(null);
-              }}
-              className="text-xs text-[#9BA3B4] hover:text-[#F1F3F7] transition-colors"
-            >
-              Reset default
-            </button>
+            {draftProvider === 'gradio' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftUrl(DEFAULT_ENDPOINT_URL);
+                  setTestResult(null);
+                }}
+                className="text-xs text-[#9BA3B4] hover:text-[#F1F3F7] transition-colors"
+              >
+                Reset default
+              </button>
+            ) : (
+              <span className="text-[11px] text-[#6E7789]">
+                Supports H3 Pro text, frames, refs &amp; voices
+              </span>
+            )}
 
             <div className="flex items-center gap-2">
               <button

@@ -195,9 +195,9 @@ export function ComposerPanel({
     ? [lora1Meta?.triggerWord, lora2Meta?.triggerWord].filter((t): t is string => Boolean(t))
     : [];
 
-  // Pull live recommended strength & description from /lora_info when connected
+  // Pull live recommended strength & description from /lora_info when connected to Gradio
   useEffect(() => {
-    if (params.lora1 === 'None') {
+    if (params.lora1 === 'None' || connection.provider !== 'gradio') {
       setLora1RemoteInfo('');
       return;
     }
@@ -220,10 +220,10 @@ export function ComposerPanel({
     return () => {
       cancelled = true;
     };
-  }, [params.lora1, connection.status, connection.baseUrl, sessionHash]);
+  }, [params.lora1, connection.provider, connection.status, connection.baseUrl, sessionHash]);
 
   useEffect(() => {
-    if (params.lora2 === 'None') {
+    if (params.lora2 === 'None' || connection.provider !== 'gradio') {
       setLora2RemoteInfo('');
       return;
     }
@@ -246,7 +246,7 @@ export function ComposerPanel({
     return () => {
       cancelled = true;
     };
-  }, [params.lora2, connection.status, connection.baseUrl, sessionHash]);
+  }, [params.lora2, connection.provider, connection.status, connection.baseUrl, sessionHash]);
 
   const handleSelectLora = (slot: 1 | 2, value: string) => {
     const meta = LORA_OPTIONS.find((l) => l.value === value);
@@ -818,9 +818,25 @@ export function ComposerPanel({
                 {refCount > 0 ? ` · ${refCount} ref${refCount === 1 ? '' : 's'}` : ''}
                 {voiceCount > 0 ? ` · ${voiceCount} voice${voiceCount === 1 ? '' : 's'}` : ''}
               </span>
-              <span>
-                Sent verbatim to H3 as your structured prompt.
-              </span>
+              {connection.provider === 'pruna' && voiceCount > 0 && refCount === 0 && !media.startFrame ? (
+                <span className="text-[#E59F3D]">
+                  Pruna voice references need at least one reference image or start frame.
+                </span>
+              ) : voiceCount > 0 && !hasDialogueText && !params.spokenLine.trim() ? (
+                <span className="text-[#E59F3D]">
+                  Voice audio attached with no dialogue lines — add dialogue above to hear that voice.
+                </span>
+              ) : connection.provider === 'pruna' && ((media.startFrame && refCount > 0) || media.endFrame) ? (
+                <span className="text-[#E59F3D]">
+                  Start/end frames trigger Pruna turbo upsampler; remove them for strict verbatim H3 prompt.
+                </span>
+              ) : (
+                <span>
+                  {connection.provider === 'pruna'
+                    ? 'Sent as H3 prompt with prompt_upsampler=off.'
+                    : 'Sent verbatim to H3 as your structured prompt.'}
+                </span>
+              )}
             </div>
           </div>
         </section>
@@ -1299,7 +1315,11 @@ export function ComposerPanel({
               )}
               <span className="text-sm font-semibold text-[#F1F3F7]">LoRA Adapters</span>
               <span className="text-xs font-mono tabular-nums text-[#6E7789]">
-                {activeLoraCount > 0 ? `${activeLoraCount} active` : 'None active'}
+                {connection.provider === 'pruna'
+                  ? 'Gradio only'
+                  : activeLoraCount > 0
+                    ? `${activeLoraCount} active`
+                    : 'None active'}
               </span>
             </div>
           </button>
@@ -1581,6 +1601,12 @@ export function ComposerPanel({
             <span className="font-sans text-xs font-medium text-[#E59F3D]">{queueNotice}</span>
           ) : (
             <>
+              {connection.provider === 'pruna' && (
+                <>
+                  <span className="text-[#E59F3D]">Pruna AI</span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
               <span>{params.resolution.split(' ')[0]}</span>
               <span aria-hidden="true">·</span>
               <span>{params.duration}</span>

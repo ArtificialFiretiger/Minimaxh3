@@ -1,5 +1,9 @@
 export type ActiveTab = 'compose' | 'monitor' | 'characters' | 'library' | 'schema';
 
+export type ApiProvider = 'gradio' | 'pruna';
+
+export type PrunaModelChoice = 'auto' | 'p-video-2-pro' | 'p-video-2-pro-reference' | 'p-video-2';
+
 export type JobStatus = 'idle' | 'queued' | 'uploading' | 'submitting' | 'running' | 'completed' | 'stopped' | 'error';
 
 export interface GradioFileMeta {
@@ -121,6 +125,9 @@ export interface JobRecord {
   durationMs?: number;
   status: JobStatus;
   statusMessage: string;
+  provider?: ApiProvider;
+  prunaModel?: string;
+  prunaPredictionId?: string | null;
   endpointUrl: string;
   videoUrl: string | null;
   videoPath: string | null;
@@ -135,6 +142,8 @@ export interface JobRecord {
 }
 
 export interface ConnectionInfo {
+  provider: ApiProvider;
+  prunaModel: PrunaModelChoice;
   baseUrl: string;
   status: 'unknown' | 'checking' | 'connected' | 'error';
   latencyMs: number | null;

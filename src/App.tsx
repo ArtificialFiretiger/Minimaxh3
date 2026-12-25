@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveTab,
   AiProgressPayload,
+  ApiProvider,
   CharacterProfile,
   ConnectionInfo,
   ExamplePrompt,
@@ -15,10 +16,16 @@ import type {
   JobRecord,
   JobStatus,
   LocalMediaFile,
+  PrunaModelChoice,
   ServerVideoRecord,
   StatusLogEntry,
 } from './types';
-import { DEFAULT_ENDPOINT_URL, DEFAULT_PARAMS, STORAGE_KEYS } from './lib/gradioConfig';
+import {
+  DEFAULT_ENDPOINT_URL,
+  DEFAULT_PARAMS,
+  PRUNA_ENDPOINT_URL,
+  STORAGE_KEYS,
+} from './lib/gradioConfig';
 import { buildH3FinalPrompt } from './lib/h3PromptBuilder';
 import {
   cloneLocalMedia,
@@ -46,6 +53,11 @@ import {
   startGeneration,
   stopGeneration,
 } from './lib/gradioClient';
+import {
+  checkPrunaConnection,
+  pollPrunaPrediction,
+  startPrunaGeneration,
+} from './lib/prunaClient';
 import { TopBar } from './components/TopBar';
 import { ComposerPanel } from './components/ComposerPanel';
 import { MonitorPanel } from './components/MonitorPanel';
@@ -88,6 +100,32 @@ function readStoredEndpoint(): string {
     return saved ? normalizeBaseUrl(saved) : DEFAULT_ENDPOINT_URL;
   } catch {
     return DEFAULT_ENDPOINT_URL;
+  }
+}
+
+function readStoredProvider(): ApiProvider {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.endpointProvider);
+    return saved === 'pruna' ? 'pruna' : 'gradio';
+  } catch {
+    return 'gradio';
+  }
+}
+
+function readStoredPrunaModel(): PrunaModelChoice {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.prunaModel);
+    if (
+      saved === 'auto' ||
+      saved === 'p-video-2-pro' ||
+      saved === 'p-video-2-pro-reference' ||
+      saved === 'p-video-2'
+    ) {
+      return saved;
+    }
+    return 'auto';
+  } catch {
+    return 'auto';
   }
 }
 
@@ -167,14 +205,19 @@ export default function App() {
   const mediaByJobIdRef = useRef<Map<string, GenerationMedia>>(new Map());
   const queueNoticeTimerRef = useRef<number | null>(null);
 
-  const [connection, setConnection] = useState<ConnectionInfo>(() => ({
-    baseUrl: readStoredEndpoint(),
-    status: 'unknown',
-    latencyMs: null,
-    endpointCount: null,
-    lastCheckedAt: null,
-    errorMessage: null,
-  }));
+  const [connection, setConnection] = useState<ConnectionInfo>(() => {
+    const provider = readStoredProvider();
+    return {
+      provider,
+      prunaModel: readStoredPrunaModel(),
+      baseUrl: provider === 'pruna' ? PRUNA_ENDPOINT_URL : readStoredEndpoint(),
+      status: 'unknown',
+      latencyMs: null,
+      endpointCount: null,
+      lastCheckedAt: null,
+      errorMessage: null,
+    };
+  });
 
   const [params, setParams] = useState<GenerationParams>(() => readStoredDraft());
   const [media, setMedia] = useState<GenerationMedia>(() => createEmptyMedia());
@@ -202,6 +245,10 @@ export default function App() {
   const queuedJobIdsRef = useRef<string[]>(queuedJobIds);
   const autoRunQueueRef = useRef<boolean>(autoRunQueue);
   const baseUrlRef = useRef<string>(connection.baseUrl);
+  const providerRef = useRef<ApiProvider>(connection.provider);
+  const prunaModelRef = useRef<PrunaModelChoice>(connection.prunaModel);
+  const activeJobProviderRef = useRef<ApiProvider>(connection.provider);
+  const activePrunaPredictionIdRef = useRef<string | null>(null);
   const runPollRef = useRef<() => Promise<void>>(async () => {});
   const runQueuedByIdRef = useRef<(jobId: string) => void>(() => {});
 
@@ -217,6 +264,12 @@ export default function App() {
   useEffect(() => {
     baseUrlRef.current = connection.baseUrl;
   }, [connection.baseUrl]);
+  useEffect(() => {
+    providerRef.current = connection.provider;
+  }, [connection.provider]);
+  useEffect(() => {
+    prunaModelRef.current = connection.prunaModel;
+  }, [connection.prunaModel]);
 
   const [status, setStatus] = useState<JobStatus>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('');
@@ -253,14 +306,18 @@ export default function App() {
     }, 2800);
   }, []);
 
-  // Persist jobs, draft params, and endpoint URL in localStorage
+  // Persist jobs, draft params, and endpoint configuration in localStorage
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.endpointUrl, connection.baseUrl);
+      localStorage.setItem(STORAGE_KEYS.endpointProvider, connection.provider);
+      localStorage.setItem(STORAGE_KEYS.prunaModel, connection.prunaModel);
+      if (connection.provider === 'gradio' && connection.baseUrl) {
+        localStorage.setItem(STORAGE_KEYS.endpointUrl, connection.baseUrl);
+      }
     } catch {
       // storage unavailable
     }
-  }, [connection.baseUrl]);
+  }, [connection.provider, connection.prunaModel, connection.baseUrl]);
 
   useEffect(() => {
     try {
@@ -422,6 +479,7 @@ export default function App() {
       // Release active server tracking immediately
       runningJobIdRef.current = null;
       runStartedAtRef.current = null;
+      activePrunaPredictionIdRef.current = null;
       setAutoPoll(false);
 
       if (jobId) {
@@ -480,28 +538,66 @@ export default function App() {
   );
 
   const runConnectionCheck = useCallback(
-    async (targetUrl?: string) => {
-      const url = normalizeBaseUrl(targetUrl ?? baseUrlRef.current);
-      setConnection((prev) => ({
-        ...prev,
-        baseUrl: url,
+    async (override?: {
+      provider?: ApiProvider;
+      baseUrl?: string;
+      prunaModel?: PrunaModelChoice;
+    }) => {
+      const targetProvider = override?.provider ?? providerRef.current;
+      const targetModel = override?.prunaModel ?? prunaModelRef.current;
+      const targetUrl =
+        targetProvider === 'pruna'
+          ? PRUNA_ENDPOINT_URL
+          : normalizeBaseUrl(override?.baseUrl ?? baseUrlRef.current);
+
+      setConnection({
+        provider: targetProvider,
+        prunaModel: targetModel,
+        baseUrl: targetUrl,
         status: 'checking',
+        latencyMs: null,
+        endpointCount: null,
+        lastCheckedAt: null,
         errorMessage: null,
-      }));
+      });
+
       try {
-        const info = await checkConnection(url);
-        setConnection({
-          baseUrl: url,
-          status: 'connected',
-          latencyMs: info.latencyMs,
-          endpointCount: info.endpointCount,
-          lastCheckedAt: new Date().toISOString(),
-          errorMessage: null,
-        });
+        if (targetProvider === 'pruna') {
+          const prunaHealth = await checkPrunaConnection();
+          setConnection({
+            provider: 'pruna',
+            prunaModel: targetModel,
+            baseUrl: PRUNA_ENDPOINT_URL,
+            status: 'connected',
+            latencyMs: prunaHealth.latencyMs,
+            endpointCount: 4,
+            lastCheckedAt: new Date().toISOString(),
+            errorMessage: null,
+          });
+        } else {
+          const info = await checkConnection(targetUrl);
+          setConnection({
+            provider: 'gradio',
+            prunaModel: targetModel,
+            baseUrl: targetUrl,
+            status: 'connected',
+            latencyMs: info.latencyMs,
+            endpointCount: info.endpointCount,
+            lastCheckedAt: new Date().toISOString(),
+            errorMessage: null,
+          });
+        }
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unable to reach Gradio endpoint.';
+        const message =
+          err instanceof Error
+            ? err.message
+            : targetProvider === 'pruna'
+              ? 'Unable to reach Pruna API.'
+              : 'Unable to reach Gradio endpoint.';
         setConnection({
-          baseUrl: url,
+          provider: targetProvider,
+          prunaModel: targetModel,
+          baseUrl: targetUrl,
           status: 'error',
           latencyMs: null,
           endpointCount: null,
@@ -580,6 +676,78 @@ export default function App() {
     const baseUrl = baseUrlRef.current;
 
     try {
+      // Pruna AI prediction polling path
+      const activePredId =
+        runningJobIdRef.current && activeJobProviderRef.current === 'pruna'
+          ? activePrunaPredictionIdRef.current
+          : null;
+      const selectedJobObj = selectedJobIdRef.current
+        ? jobsRef.current.find((j) => j.id === selectedJobIdRef.current)
+        : null;
+      const prunaPollId =
+        activePredId ||
+        (!runningJobIdRef.current &&
+        selectedJobObj?.provider === 'pruna' &&
+        selectedJobObj?.prunaPredictionId
+          ? selectedJobObj.prunaPredictionId
+          : null);
+
+      if (prunaPollId) {
+        const prunaRes = await pollPrunaPrediction(prunaPollId);
+        const elapsedSec = runStartedAtRef.current
+          ? Math.max(0, Math.round((Date.now() - runStartedAtRef.current) / 1000))
+          : 0;
+
+        if (prunaRes.status === 'succeeded' && prunaRes.playbackUrl) {
+          const msg = 'Completed on Pruna AI.';
+          if (runningJobIdRef.current) {
+            finalizeActiveJob(
+              'completed',
+              msg,
+              prunaRes.playbackUrl,
+              prunaRes.generationUrl || `${prunaPollId}.mp4`
+            );
+          } else {
+            setVideoUrl(prunaRes.playbackUrl);
+            setVideoPath(prunaRes.generationUrl || `${prunaPollId}.mp4`);
+            setStatus('completed');
+            setStatusMessage(msg);
+          }
+          return;
+        }
+
+        if (prunaRes.status === 'failed' || prunaRes.status === 'canceled') {
+          const errMsg = prunaRes.errorMessage || `Pruna AI prediction ${prunaRes.status}.`;
+          if (runningJobIdRef.current) {
+            finalizeActiveJob(
+              prunaRes.status === 'canceled' ? 'stopped' : 'error',
+              errMsg,
+              null,
+              null
+            );
+          } else {
+            setStatus(prunaRes.status === 'canceled' ? 'stopped' : 'error');
+            setStatusMessage(errMsg);
+          }
+          return;
+        }
+
+        const liveMsg = `⏳ Pruna AI (${prunaRes.status}) · ${formatElapsed(elapsedSec * 1000)}`;
+        if (runningJobIdRef.current) {
+          updateJob(runningJobIdRef.current, { status: 'running', statusMessage: liveMsg });
+        }
+        if (!selectedJobIdRef.current || selectedJobIdRef.current === runningJobIdRef.current) {
+          setStatus('running');
+          setStatusMessage(liveMsg);
+        }
+        return;
+      }
+
+      if (providerRef.current === 'pruna' && !runningJobIdRef.current) {
+        appendLog('poll', 'No active Pruna AI prediction selected.');
+        return;
+      }
+
       // Primary ground truth: lightweight stateless /aiq_progress JSON route
       const liveProgress = await fetchAiProgress(baseUrl);
 
@@ -743,7 +911,40 @@ export default function App() {
 
   // Check endpoint connectivity, reconcile stale local jobs, and sync server state on mount
   useEffect(() => {
-    runConnectionCheck(connection.baseUrl);
+    runConnectionCheck();
+    if (providerRef.current === 'pruna') {
+      const activePrunaJob = jobsRef.current.find(
+        (j) =>
+          j.provider === 'pruna' &&
+          j.prunaPredictionId &&
+          (j.status === 'running' || j.status === 'submitting')
+      );
+      if (activePrunaJob?.prunaPredictionId) {
+        runningJobIdRef.current = activePrunaJob.id;
+        activeJobProviderRef.current = 'pruna';
+        activePrunaPredictionIdRef.current = activePrunaJob.prunaPredictionId;
+        activeJobFinalizedRef.current = false;
+        runStartedAtRef.current = Date.parse(activePrunaJob.createdAt) || Date.now();
+        setSelectedJobId(activePrunaJob.id);
+        setStatus('running');
+        setAutoPoll(true);
+        appendLog('poll', `Resumed polling Pruna AI prediction ${activePrunaJob.prunaPredictionId}`);
+      } else {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.status === 'running' || j.status === 'uploading' || j.status === 'submitting'
+              ? {
+                  ...j,
+                  status: 'stopped',
+                  statusMessage: 'Session reloaded before completion status was recorded.',
+                }
+              : j
+          )
+        );
+      }
+      return;
+    }
+
     fetchAiProgress(connection.baseUrl).then(async (live) => {
       if (!live) return;
       setProgress(live);
@@ -852,27 +1053,33 @@ export default function App() {
       clearAdvanceTimer();
 
       const baseUrl = baseUrlRef.current;
+      const activeProvider = providerRef.current;
+      activeJobProviderRef.current = activeProvider;
+      activePrunaPredictionIdRef.current = null;
 
-      // Capture backend's exact baseline BEFORE calling start_generation
-      const preProgress = await fetchAiProgress(baseUrl);
-      if (preProgress?.active) {
-        // Wait briefly for the previous job to finish releasing the GPU lock
-        for (let attempt = 0; attempt < 10; attempt++) {
-          setStatusMessage('Waiting for previous generation to release GPU...');
-          await sleep(1500);
-          const check = await fetchAiProgress(baseUrl);
-          if (!check || !check.active) break;
+      if (activeProvider === 'gradio') {
+        // Capture backend's exact baseline BEFORE calling start_generation
+        const preProgress = await fetchAiProgress(baseUrl);
+        if (preProgress?.active) {
+          // Wait briefly for the previous job to finish releasing the GPU lock
+          for (let attempt = 0; attempt < 10; attempt++) {
+            setStatusMessage('Waiting for previous generation to release GPU...');
+            await sleep(1500);
+            const check = await fetchAiProgress(baseUrl);
+            if (!check || !check.active) break;
+          }
         }
+
+        const settledBaseline = await fetchAiProgress(baseUrl);
+        jobBaselineRef.current = {
+          finished: settledBaseline?.finished ?? preProgress?.finished ?? 0,
+          started: settledBaseline?.started ?? preProgress?.started ?? 0,
+          video: settledBaseline?.video ?? preProgress?.video ?? null,
+          sawActive: false,
+          inactivePolls: 0,
+        };
       }
 
-      const settledBaseline = await fetchAiProgress(baseUrl);
-      jobBaselineRef.current = {
-        finished: settledBaseline?.finished ?? preProgress?.finished ?? 0,
-        started: settledBaseline?.started ?? preProgress?.started ?? 0,
-        video: settledBaseline?.video ?? preProgress?.video ?? null,
-        sawActive: false,
-        inactivePolls: 0,
-      };
       activeJobFinalizedRef.current = false;
       runningJobIdRef.current = jobId;
       setSelectedJobId(jobId);
@@ -887,13 +1094,59 @@ export default function App() {
       setStatus('uploading');
       setSubmitLabel('Uploading...');
       setStatusMessage('Preparing submission...');
-      updateJob(jobId, { status: 'uploading', statusMessage: 'Preparing submission...' });
+      updateJob(jobId, {
+        provider: activeProvider,
+        status: 'uploading',
+        statusMessage: 'Preparing submission...',
+      });
       appendLog(
         'submit',
-        `Starting ${jobParams.resolution} · ${jobParams.duration} · ${jobParams.sampler}`
+        `Starting (${activeProvider === 'pruna' ? 'Pruna AI' : 'Gradio'}) · ${jobParams.resolution} · ${jobParams.duration}`
       );
 
       try {
+        if (activeProvider === 'pruna') {
+          const prunaRes = await startPrunaGeneration(
+            jobParams,
+            jobMedia,
+            prunaModelRef.current,
+            (msg) => {
+              setStatusMessage(msg);
+              setSubmitLabel(msg.startsWith('Uploading') ? 'Uploading...' : 'Submitting...');
+              appendLog('upload', msg);
+            }
+          );
+
+          mediaByJobIdRef.current.delete(jobId);
+          activePrunaPredictionIdRef.current = prunaRes.predictionId;
+          updateJob(jobId, {
+            provider: 'pruna',
+            prunaModel: prunaRes.model,
+            prunaPredictionId: prunaRes.predictionId,
+          });
+
+          if (prunaRes.status === 'succeeded' && prunaRes.playbackUrl) {
+            finalizeActiveJob(
+              'completed',
+              'Completed on Pruna AI.',
+              prunaRes.playbackUrl,
+              prunaRes.generationUrl || `${prunaRes.predictionId}.mp4`
+            );
+            return;
+          }
+
+          const runningMsg = `Pruna AI prediction queued (${prunaRes.model} · ${prunaRes.predictionId} · ${prunaRes.uploadedImages} img, ${prunaRes.uploadedAudios} audio · H3 ${prunaRes.promptMode})`;
+          setStatus('running');
+          setStatusMessage(runningMsg);
+          updateJob(jobId, { status: 'running', statusMessage: runningMsg });
+          appendLog('submit', runningMsg);
+          setAutoPoll(true);
+          window.setTimeout(() => {
+            runPollRef.current();
+          }, 1800);
+          return;
+        }
+
         const result = await startGeneration(
           baseUrl,
           sessionHash,
@@ -1039,6 +1292,8 @@ export default function App() {
         updatedAt: now,
         status: initialStatus,
         statusMessage: initialMessage,
+        provider: connection.provider,
+        prunaModel: connection.provider === 'pruna' ? connection.prunaModel : undefined,
         endpointUrl: connection.baseUrl,
         videoUrl: null,
         videoPath: null,
@@ -1050,7 +1305,7 @@ export default function App() {
         hasCustomLoraFile: Boolean(media.customLoraFile),
       };
     },
-    [connection.baseUrl, params, media]
+    [connection.baseUrl, connection.provider, connection.prunaModel, params, media]
   );
 
   const enqueueCurrent = useCallback(() => {
@@ -1325,6 +1580,10 @@ export default function App() {
   const handleStop = useCallback(async () => {
     clearAdvanceTimer();
     setAutoRunQueue(false);
+    if (activeJobProviderRef.current === 'pruna' || providerRef.current === 'pruna') {
+      finalizeActiveJob('stopped', 'Stopped monitoring Pruna AI prediction.', null, null);
+      return;
+    }
     try {
       const res = await stopGeneration(baseUrlRef.current, sessionHash);
       setStatusMessage(res.status || 'Stop requested.');
@@ -1341,6 +1600,47 @@ export default function App() {
   }, [clearAdvanceTimer, sessionHash, appendLog, finalizeActiveJob]);
 
   const handleLoadLatest = useCallback(async () => {
+    if (providerRef.current === 'pruna') {
+      const selectedJobObj = selectedJobIdRef.current
+        ? jobsRef.current.find((j) => j.id === selectedJobIdRef.current)
+        : jobsRef.current.find((j) => j.provider === 'pruna' && j.prunaPredictionId);
+      if (selectedJobObj?.prunaPredictionId) {
+        try {
+          const prunaRes = await pollPrunaPrediction(selectedJobObj.prunaPredictionId);
+          if (prunaRes.status === 'succeeded' && prunaRes.playbackUrl) {
+            setVideoUrl(prunaRes.playbackUrl);
+            setVideoPath(prunaRes.generationUrl || `${selectedJobObj.prunaPredictionId}.mp4`);
+            setStatus('completed');
+            setStatusMessage('Loaded Pruna AI video.');
+            updateJob(selectedJobObj.id, {
+              videoUrl: prunaRes.playbackUrl,
+              videoPath: prunaRes.generationUrl || `${selectedJobObj.prunaPredictionId}.mp4`,
+              status: 'completed',
+              statusMessage: 'Completed on Pruna AI.',
+            });
+            void pullCompletedVideoToServer(
+              prunaRes.playbackUrl,
+              prunaRes.generationUrl,
+              selectedJobObj.params.scene,
+              selectedJobObj.id
+            );
+            return;
+          }
+          setStatusMessage(`Pruna AI status: ${prunaRes.status}`);
+          appendLog('latest', `Pruna AI prediction ${selectedJobObj.prunaPredictionId}: ${prunaRes.status}`);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to check Pruna prediction.';
+          setStatusMessage(msg);
+          appendLog('error', msg);
+          return;
+        }
+      }
+      await refreshServerVideos();
+      appendLog('latest', 'Refreshed /videos archive.');
+      return;
+    }
+
     const baseUrl = baseUrlRef.current;
     try {
       const liveProgress = await fetchAiProgress(baseUrl);
@@ -1464,10 +1764,13 @@ export default function App() {
   }, []);
 
   const handleSaveEndpoint = useCallback(
-    (url: string) => {
+    (config: { provider: ApiProvider; baseUrl: string; prunaModel: PrunaModelChoice }) => {
       pollStateRef.current = 0;
       setProgress(null);
-      runConnectionCheck(url);
+      providerRef.current = config.provider;
+      prunaModelRef.current = config.prunaModel;
+      baseUrlRef.current = config.baseUrl;
+      runConnectionCheck(config);
     },
     [runConnectionCheck]
   );
@@ -1677,6 +1980,7 @@ export default function App() {
           <SchemaView
             connection={connection}
             params={params}
+            media={media}
             onTestConnection={() => runConnectionCheck()}
             onOpenEndpointModal={() => setEndpointModalOpen(true)}
           />
@@ -1687,7 +1991,7 @@ export default function App() {
         open={endpointModalOpen}
         connection={connection}
         onClose={() => setEndpointModalOpen(false)}
-        onSaveUrl={handleSaveEndpoint}
+        onSaveEndpoint={handleSaveEndpoint}
       />
     </div>
   );

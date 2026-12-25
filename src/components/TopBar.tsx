@@ -102,7 +102,11 @@ export function TopBar({
             type="button"
             onClick={onOpenEndpointModal}
             className="flex h-9 items-center gap-2 rounded-md border border-[#313847] bg-[#12151B] px-3.5 text-xs font-medium text-[#F1F3F7] transition-colors hover:border-[#475066] hover:bg-[#171B23] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
-            title={connection.baseUrl}
+            title={
+              connection.provider === 'pruna'
+                ? `Pruna AI · ${connection.prunaModel} (${connection.baseUrl})`
+                : connection.baseUrl
+            }
           >
             {isConnected ? (
               <PlugZap className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
@@ -115,11 +119,17 @@ export function TopBar({
             <span>
               {connection.status === 'checking'
                 ? 'Checking'
-                : isConnected
-                  ? 'Connected'
-                  : isError
-                    ? 'Offline'
-                    : 'Endpoint'}
+                : connection.provider === 'pruna'
+                  ? isConnected
+                    ? 'Pruna AI'
+                    : isError
+                      ? 'Pruna Offline'
+                      : 'Pruna AI'
+                  : isConnected
+                    ? 'Connected'
+                    : isError
+                      ? 'Offline'
+                      : 'Endpoint'}
             </span>
           </button>
         </div>

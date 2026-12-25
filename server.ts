@@ -1,6 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -627,6 +628,87 @@ async function listServerCharacters() {
   return records;
 }
 
+const PRUNA_BASE_URL = 'https://api.pruna.ai';
+const ALLOWED_PRUNA_MODELS = new Set([
+  'p-video-2-pro',
+  'p-video-2-pro-reference',
+  'p-video-2',
+  'p-video',
+]);
+
+function getPrunaApiKey(): string {
+  const fromEnv = (process.env.PRUNA_API_KEY || '').trim();
+  if (fromEnv && fromEnv !== 'MY_PRUNA_API_KEY') {
+    return fromEnv;
+  }
+  try {
+    const envPath = path.resolve(__dirname, '.env');
+    if (fsSync.existsSync(envPath)) {
+      const content = fsSync.readFileSync(envPath, 'utf8');
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = trimmed.slice(0, eqIdx).trim();
+        if (key !== 'PRUNA_API_KEY') continue;
+        let val = trimmed.slice(eqIdx + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1).trim();
+        }
+        if (val && val !== 'MY_PRUNA_API_KEY') {
+          return val;
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable .env
+  }
+  return '';
+}
+
+function isStrictPrunaDeliveryUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.toLowerCase() === 'api.pruna.ai' &&
+      !parsed.port &&
+      parsed.pathname.startsWith('/v1/predictions/delivery/')
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapPrunaDeliverySourceUrl(rawUrl: string): string {
+  try {
+    const trimmed = rawUrl.trim();
+    if (/^(\/|https?:\/\/)/i.test(trimmed)) {
+      const parsed = new URL(trimmed, 'http://localhost');
+      if (
+        parsed.pathname.endsWith('/api/pruna/delivery') ||
+        parsed.pathname.endsWith('/api/pruna.php')
+      ) {
+        const inner = parsed.searchParams.get('url') || '';
+        const strict = isStrictPrunaDeliveryUrl(inner);
+        if (strict) {
+          return strict.toString();
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return rawUrl;
+}
+
 async function fetchPublicRemoteUrl(
   rawUrl: string,
   acceptHeader: string,
@@ -637,14 +719,21 @@ async function fetchPublicRemoteUrl(
   try {
     let currentUrl = await assertPublicHttpUrl(rawUrl);
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const headers: Record<string, string> = {
+        Accept: acceptHeader,
+        'User-Agent': 'H3-Studio-MediaFetcher/1.0',
+      };
+      if (currentUrl.protocol === 'https:' && currentUrl.hostname.toLowerCase() === 'api.pruna.ai') {
+        const prunaKey = getPrunaApiKey();
+        if (prunaKey) {
+          headers.apikey = prunaKey;
+        }
+      }
       const resp = await fetch(currentUrl.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          Accept: acceptHeader,
-          'User-Agent': 'H3-Studio-MediaFetcher/1.0',
-        },
+        headers,
       });
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get('location');
@@ -836,6 +925,7 @@ async function startServer() {
   app.use('/api/fetch-media', express.json({ limit: '64kb' }));
   app.use('/api/videos', express.json({ limit: '6mb' }));
   app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '70mb' }));
+  app.use(['/api/pruna', '/h3minimax/api/pruna'], express.json({ limit: '65mb' }));
 
   app.post('/api/fetch-media', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
@@ -966,7 +1056,8 @@ async function startServer() {
   });
 
   app.post('/api/videos/pull', async (req, res) => {
-    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const inputUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const rawUrl = unwrapPrunaDeliverySourceUrl(inputUrl);
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2000) : '';
     const preferredName = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
     const thumbDataUrl = typeof req.body?.thumbnailDataUrl === 'string' ? req.body.thumbnailDataUrl : '';
@@ -1266,6 +1357,433 @@ async function startServer() {
       fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
     ]);
     res.json({ deleted: id });
+  });
+
+  app.get(['/api/pruna/health', '/h3minimax/api/pruna/health'], async (_req, res) => {
+    const apiKey = getPrunaApiKey();
+    if (!apiKey) {
+      res.json({
+        ok: false,
+        configured: false,
+        error: 'PRUNA_API_KEY is not configured on the server (.env or host environment).',
+      });
+      return;
+    }
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/predictions/status/health-probe-check`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          apikey: apiKey,
+          Accept: 'application/json',
+        },
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (upstream.status === 401 || upstream.status === 403) {
+        res.status(401).json({
+          ok: false,
+          configured: true,
+          latencyMs,
+          error: `Pruna API rejected PRUNA_API_KEY (HTTP ${upstream.status}).`,
+        });
+        return;
+      }
+      // 404 / 400 / 422 / 200 all confirm valid auth + reachability against api.pruna.ai
+      res.json({
+        ok: upstream.status < 500,
+        configured: true,
+        latencyMs,
+        status: upstream.status,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        configured: true,
+        error: err instanceof Error ? err.message : 'Unable to reach api.pruna.ai.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  function canonicalizePrunaMime(raw: string): string {
+    const clean = raw.split(';')[0].trim().toLowerCase();
+    if (
+      clean === 'audio/x-wav' ||
+      clean === 'audio/wave' ||
+      clean === 'audio/vnd.wave' ||
+      clean === 'audio/x-pn-wav'
+    ) {
+      return 'audio/wav';
+    }
+    if (clean === 'audio/mp3' || clean === 'audio/x-mp3' || clean === 'audio/x-mpeg') {
+      return 'audio/mpeg';
+    }
+    if (clean === 'audio/x-m4a' || clean === 'audio/m4a') {
+      return 'audio/mp4';
+    }
+    if (clean === 'audio/x-flac') {
+      return 'audio/flac';
+    }
+    if (clean === 'audio/x-aac') {
+      return 'audio/aac';
+    }
+    return clean;
+  }
+
+  function resolvePrunaUploadMime(rawMime: string, bodyType: unknown, filename: string): string {
+    const cleanRaw = canonicalizePrunaMime(rawMime);
+    if (
+      cleanRaw.startsWith('image/') ||
+      cleanRaw.startsWith('audio/') ||
+      cleanRaw === 'video/mp4' ||
+      cleanRaw === 'video/webm'
+    ) {
+      return cleanRaw;
+    }
+    const cleanBodyType = typeof bodyType === 'string' ? canonicalizePrunaMime(bodyType) : '';
+    if (
+      cleanBodyType.startsWith('image/') ||
+      cleanBodyType.startsWith('audio/') ||
+      cleanBodyType === 'video/mp4' ||
+      cleanBodyType === 'video/webm'
+    ) {
+      return cleanBodyType;
+    }
+    const ext = path.extname(filename.toLowerCase());
+    return IMAGE_EXT_MIME[ext] || AUDIO_EXT_MIME[ext] || VIDEO_EXT_MIME[ext] || cleanRaw;
+  }
+
+  function extractPrunaUpstreamError(json: Record<string, unknown>, fallback: string): string {
+    if (typeof json.error === 'string' && json.error.trim()) return json.error.trim();
+    if (json.error && typeof json.error === 'object') {
+      const msg = (json.error as Record<string, unknown>).message;
+      if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    }
+    if (typeof json.message === 'string' && json.message.trim()) return json.message.trim();
+    if (typeof json.detail === 'string' && json.detail.trim()) return json.detail.trim();
+    if (Array.isArray(json.detail) && json.detail.length > 0) {
+      const joined = json.detail
+        .map((d) => {
+          if (typeof d === 'string') return d;
+          if (d && typeof d === 'object') {
+            const rec = d as Record<string, unknown>;
+            const loc = Array.isArray(rec.loc) ? rec.loc.join('.') : '';
+            const msg = typeof rec.msg === 'string' ? rec.msg : JSON.stringify(rec);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('; ');
+      if (joined) return joined;
+    }
+    return fallback;
+  }
+
+  function isStrictPrunaFileUrl(rawUrl: unknown): boolean {
+    if (typeof rawUrl !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      return (
+        parsed.protocol === 'https:' &&
+        parsed.hostname.toLowerCase() === 'api.pruna.ai' &&
+        !parsed.port &&
+        parsed.pathname.startsWith('/v1/files/')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function validatePrunaInputMediaUrls(input: Record<string, unknown>): string | null {
+    const arrayOrStringFields = ['image', 'audio', 'video'] as const;
+    for (const field of arrayOrStringFields) {
+      const val = input[field];
+      if (val === undefined || val === null) continue;
+      if (typeof val === 'string') {
+        if (!isStrictPrunaFileUrl(val)) {
+          return `Invalid ${field} URL: upload media via /api/pruna/files first.`;
+        }
+      } else if (Array.isArray(val)) {
+        for (const item of val) {
+          if (!isStrictPrunaFileUrl(item)) {
+            return `Invalid ${field} URL entry: upload media via /api/pruna/files first.`;
+          }
+        }
+      } else {
+        return `Invalid ${field} field type.`;
+      }
+    }
+    const singleFields = ['first_frame_image', 'last_frame_image'] as const;
+    for (const field of singleFields) {
+      const val = input[field];
+      if (val === undefined || val === null) continue;
+      if (!isStrictPrunaFileUrl(val)) {
+        return `Invalid ${field} URL: upload media via /api/pruna/files first.`;
+      }
+    }
+    return null;
+  }
+
+  app.post(['/api/pruna/files', '/h3minimax/api/pruna/files'], async (req, res) => {
+    const apiKey = getPrunaApiKey();
+    if (!apiKey) {
+      res.status(500).json({ error: 'PRUNA_API_KEY is not configured on the server.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : null;
+    const dataUrl = typeof body?.dataUrl === 'string' ? body.dataUrl.trim() : '';
+    const rawName = sanitizeOriginalCharacterFilename(body?.name, 'media-upload.bin');
+    const match = dataUrl.match(/^data:([a-zA-Z0-9.+/-]*)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) {
+      res.status(400).json({ error: 'Invalid base64 media payload.' });
+      return;
+    }
+    const mime = resolvePrunaUploadMime(match[1], body?.type, rawName);
+    if (!mime.startsWith('image/') && !mime.startsWith('audio/') && mime !== 'video/mp4' && mime !== 'video/webm') {
+      res.status(415).json({ error: `Unsupported media type for Pruna upload: ${mime || 'unknown'}` });
+      return;
+    }
+    const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (buf.length === 0) {
+      res.status(400).json({ error: 'Media file is empty.' });
+      return;
+    }
+    if (mime.startsWith('image/') && buf.length > 20 * 1024 * 1024) {
+      res.status(413).json({ error: 'Image exceeds Pruna’s 20 MB per-image upload limit.' });
+      return;
+    }
+    if (buf.length > 45 * 1024 * 1024) {
+      res.status(413).json({ error: 'Media file exceeds the 45 MB upload limit.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    try {
+      const form = new FormData();
+      form.append('content', new Blob([buf], { type: mime }), rawName);
+      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/files`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          apikey: apiKey,
+        },
+        body: form,
+      });
+      const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!upstream.ok) {
+        const msg = extractPrunaUpstreamError(
+          json,
+          `Pruna file upload failed (HTTP ${upstream.status}).`
+        );
+        res.status(upstream.status).json({ ...json, error: msg });
+        return;
+      }
+      const urls = json.urls && typeof json.urls === 'object' ? (json.urls as Record<string, unknown>) : {};
+      const fileId = typeof json.id === 'string' ? json.id : '';
+      const fileUrl =
+        (typeof urls.get === 'string' && urls.get) ||
+        (typeof json.url === 'string' && json.url) ||
+        (fileId ? `${PRUNA_BASE_URL}/v1/files/${fileId}` : '');
+      if (!fileUrl || !isStrictPrunaFileUrl(fileUrl)) {
+        res.status(502).json({ error: 'Pruna /v1/files response did not include a valid file URL.' });
+        return;
+      }
+      console.log(`[pruna/files] uploaded ${mime} (${buf.length} B) -> ${fileId || 'ok'}`);
+      res.json({ id: fileId, url: fileUrl, raw: json });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Pruna upload failed.' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.post(['/api/pruna/predictions', '/h3minimax/api/pruna/predictions'], async (req, res) => {
+    const apiKey = getPrunaApiKey();
+    if (!apiKey) {
+      res.status(500).json({ error: 'PRUNA_API_KEY is not configured on the server.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : null;
+    const model = typeof body?.model === 'string' ? body.model.trim() : '';
+    const input =
+      body?.input && typeof body.input === 'object' && !Array.isArray(body.input)
+        ? (body.input as Record<string, unknown>)
+        : null;
+    if (!ALLOWED_PRUNA_MODELS.has(model)) {
+      res.status(400).json({ error: `Unsupported Pruna model "${model}".` });
+      return;
+    }
+    if (!input || typeof input.prompt !== 'string' || !input.prompt.trim()) {
+      res.status(400).json({ error: 'Prediction prompt is required.' });
+      return;
+    }
+    const urlError = validatePrunaInputMediaUrls(input);
+    if (urlError) {
+      res.status(400).json({ error: urlError });
+      return;
+    }
+
+    const imageCount = Array.isArray(input.image)
+      ? input.image.length
+      : input.image
+        ? 1
+        : 0;
+    const audioCount = Array.isArray(input.audio)
+      ? input.audio.length
+      : input.audio
+        ? 1
+        : 0;
+    const keyframeCount =
+      (input.first_frame_image ? 1 : 0) + (input.last_frame_image ? 1 : 0);
+    console.log(
+      `[pruna/predictions] model=${model} keys=${Object.keys(input).join(',')} images=${imageCount} keyframes=${keyframeCount} audios=${audioCount} upsampler=${String(input.prompt_upsampler ?? 'default')}`
+    );
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/predictions`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          apikey: apiKey,
+          Model: model,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ input }),
+      });
+      const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!upstream.ok) {
+        const msg = extractPrunaUpstreamError(
+          json,
+          `Pruna prediction request failed (HTTP ${upstream.status}).`
+        );
+        res.status(upstream.status).json({ ...json, error: msg });
+        return;
+      }
+      res.status(upstream.status).json(json);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to create Pruna prediction.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get(['/api/pruna/status/:id', '/h3minimax/api/pruna/status/:id'], async (req, res) => {
+    const apiKey = getPrunaApiKey();
+    if (!apiKey) {
+      res.status(500).json({ error: 'PRUNA_API_KEY is not configured on the server.' });
+      return;
+    }
+    const id = (req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,120}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid prediction ID.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/predictions/status/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          apikey: apiKey,
+          Accept: 'application/json',
+        },
+      });
+      const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      res.status(upstream.status).json(json);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to poll Pruna prediction status.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get(['/api/pruna/delivery', '/h3minimax/api/pruna/delivery'], async (req, res) => {
+    const apiKey = getPrunaApiKey();
+    if (!apiKey) {
+      res.status(500).json({ error: 'PRUNA_API_KEY is not configured on the server.' });
+      return;
+    }
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const target = isStrictPrunaDeliveryUrl(rawUrl);
+    if (!target) {
+      res.status(400).json({ error: 'Invalid Pruna delivery URL.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000);
+    try {
+      const reqHeaders: Record<string, string> = {
+        apikey: apiKey,
+        Accept: 'video/*,*/*;q=0.5',
+      };
+      const range = req.get('range');
+      if (range) {
+        reqHeaders.Range = range;
+      }
+
+      let currentUrl: URL = target;
+      let upstream: Response | null = null;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const isPrunaHost =
+          currentUrl.protocol === 'https:' && currentUrl.hostname.toLowerCase() === 'api.pruna.ai';
+        const resp = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: isPrunaHost
+            ? reqHeaders
+            : { Accept: reqHeaders.Accept, ...(range ? { Range: range } : {}) },
+        });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get('location');
+          if (!loc || hop === MAX_REDIRECTS) {
+            throw new Error('Too many redirects from delivery endpoint.');
+          }
+          currentUrl = await assertPublicHttpUrl(new URL(loc, currentUrl).toString());
+          continue;
+        }
+        upstream = resp;
+        break;
+      }
+
+      if (!upstream) {
+        res.status(502).json({ error: 'No response from Pruna delivery.' });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'video/mp4';
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      res.status(upstream.status);
+      res.setHeader('Content-Type', contentType);
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Cache-Control', 'no-store');
+      const buf = await readBodyWithLimit(upstream, MAX_PULL_VIDEO_BYTES);
+      res.send(buf);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to stream Pruna video.' });
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   app.all(['/api/*', '/h3minimax/api/*'], (_req, res) => {
