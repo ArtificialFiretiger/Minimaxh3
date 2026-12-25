@@ -18,9 +18,16 @@ import {
   Search,
   StopCircle,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
-import type { JobRecord, JobStatus, LocalMediaFile, ServerVideoRecord } from '../types';
+import type {
+  ArchivedAssetInfo,
+  JobRecord,
+  JobStatus,
+  LocalMediaFile,
+  ServerVideoRecord,
+} from '../types';
 import { formatElapsed, formatRelativeTime } from '../lib/gradioClient';
 import {
   captureThumbnailDataUrl,
@@ -39,6 +46,7 @@ interface LibraryViewProps {
   onDeleteServerVideo: (name: string) => Promise<void>;
   onServerThumbnailSaved: (name: string, thumbnailUrl: string) => void;
   onWatchServerVideo: (video: ServerVideoRecord) => void;
+  onRemixServerVideo: (video: ServerVideoRecord) => void;
   onSnapshotStartFrame: (media: LocalMediaFile, info: string) => void;
   onWatch: (job: JobRecord) => void;
   onRemix: (job: JobRecord) => void;
@@ -86,6 +94,7 @@ export function LibraryView({
   onDeleteServerVideo,
   onServerThumbnailSaved,
   onWatchServerVideo,
+  onRemixServerVideo,
   onSnapshotStartFrame,
   onWatch,
   onRemix,
@@ -434,7 +443,7 @@ export function LibraryView({
                       </span>
                     </button>
 
-                    <div className="p-4 space-y-1.5">
+                    <div className="p-4 space-y-2">
                       <p className="truncate font-mono text-xs font-medium text-[#F1F3F7]" title={vid.name}>
                         {vid.name}
                       </p>
@@ -448,11 +457,80 @@ export function LibraryView({
                       <p className="font-mono text-[11px] tabular-nums text-[#6E7789]">
                         {formatBytes(vid.size)} · {formatRelativeTime(vid.modifiedAt)}
                       </p>
+
+                      {vid.refs && (() => {
+                        const refImages: Array<{ label: string; asset: ArchivedAssetInfo }> = [];
+                        if (vid.refs.startFrame) {
+                          refImages.push({ label: 'Start', asset: vid.refs.startFrame });
+                        }
+                        if (vid.refs.endFrame) {
+                          refImages.push({ label: 'End', asset: vid.refs.endFrame });
+                        }
+                        (vid.refs.references || []).forEach((img, idx) => {
+                          if (img) refImages.push({ label: `Ref ${idx + 1}`, asset: img });
+                        });
+                        const refAudios: Array<{ label: string; asset: ArchivedAssetInfo }> = [];
+                        (vid.refs.voices || []).forEach((aud, idx) => {
+                          if (aud) refAudios.push({ label: `Audio ${idx + 1}`, asset: aud });
+                        });
+
+                        if (refImages.length === 0 && refAudios.length === 0) return null;
+
+                        return (
+                          <div className="space-y-2 pt-2 border-t border-[#1D222D]">
+                            {refImages.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {refImages.map((item) => (
+                                  <a
+                                    key={`${item.label}:${item.asset.url}`}
+                                    href={item.asset.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={`${item.label}: ${item.asset.name}`}
+                                    className="group relative h-10 w-10 overflow-hidden rounded-sm border border-[#2C3342] bg-[#07080A] hover:border-[#E59F3D]/70"
+                                  >
+                                    <img
+                                      src={item.asset.url}
+                                      alt={`${item.label} reference`}
+                                      loading="lazy"
+                                      className="h-full w-full object-contain"
+                                    />
+                                    <span className="sr-only">{item.label}</span>
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                            {refAudios.length > 0 && (
+                              <div className="space-y-1.5">
+                                {refAudios.map((item) => (
+                                  <div
+                                    key={`${item.label}:${item.asset.url}`}
+                                    className="rounded-sm border border-[#222732] bg-[#0B0D10] p-1.5 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-[#9BA3B4]">
+                                      <span className="flex items-center gap-1 truncate font-mono">
+                                        <Volume2 className="h-3 w-3 shrink-0 text-[#E59F3D]" aria-hidden="true" />
+                                        <span className="truncate">{item.label}: {item.asset.name}</span>
+                                      </span>
+                                    </div>
+                                    <audio
+                                      src={item.asset.url}
+                                      controls
+                                      preload="metadata"
+                                      className="h-7 w-full"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#222732] bg-[#0E1116] px-3.5 py-2.5">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleCopyUrl(`srv:${vid.name}`, vid.url)}
@@ -465,6 +543,15 @@ export function LibraryView({
                           <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                         {isCopied ? 'Copied!' : 'Copy URL'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemixServerVideo(vid)}
+                        className="flex h-8 items-center gap-1 rounded-sm border border-[#2C3342] bg-[#12151B] px-2.5 text-xs font-medium text-[#C4CBD8] hover:border-[#E59F3D]/70 hover:text-[#F1F3F7] whitespace-nowrap"
+                        title="Load prompt, images, and audio into Compose"
+                      >
+                        <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        Remix
                       </button>
                       <button
                         type="button"
@@ -587,11 +674,17 @@ export function LibraryView({
                     <td className="py-3 px-3 font-mono text-xs tabular-nums text-[#9BA3B4] whitespace-nowrap">
                       {job.params.resolution.split(' ')[0]} · {job.params.duration} ·{' '}
                       {job.params.sampler}
-                      {(job.hasStartFrame || job.referenceCount > 0) && (
+                      {(job.hasStartFrame || job.hasEndFrame || job.referenceCount > 0 || job.voiceCount > 0) && (
                         <span className="text-[#6E7789]">
                           {' '}
-                          · {job.hasStartFrame ? 'I2V' : ''}
-                          {job.referenceCount > 0 ? ` ${job.referenceCount} ref` : ''}
+                          · {[
+                            job.hasStartFrame ? 'Start' : null,
+                            job.hasEndFrame ? 'End' : null,
+                            job.referenceCount > 0 ? `${job.referenceCount} img` : null,
+                            job.voiceCount > 0 ? `${job.voiceCount} audio` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </span>
                       )}
                     </td>
@@ -695,6 +788,18 @@ export function LibraryView({
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previewVideo;
+                    setPreviewVideo(null);
+                    onRemixServerVideo(target);
+                  }}
+                  className="flex h-8 items-center gap-1.5 rounded-sm border border-[#2C3342] bg-[#0B0D10] px-3 text-xs font-medium text-[#F1F3F7] hover:border-[#E59F3D]/70"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Remix
+                </button>
                 <button
                   type="button"
                   onClick={() => handleCopyUrl(`modal:${previewVideo.name}`, previewVideo.url)}

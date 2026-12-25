@@ -11,7 +11,7 @@ Web studio for composing, queuing, monitoring, and archiving **MiniMax H3** vide
 - **Dual API Endpoints**:
   - **Gradio / Kaggle H3**: Connects directly to a Cloudflare-tunneled `run_h3.py` Gradio server with live `/aiq_progress` polling, LoRA metadata lookups, and stop/resume support.
   - **Pruna AI (`api.pruna.ai`)**: Server-proxied integration supporting `p-video-2-pro`, `p-video-2-pro-reference`, and `p-video-2` with automatic model switching whenever reference images or voices are attached.
-- **Queue, Monitor & Video Archive**: Sequential job queue, live playback, last/current frame snapshot to Start frame, and server-side `/videos` archive with metadata and thumbnails.
+- **Queue, Monitor & Video Archive**: Sequential job queue, live playback, last/current frame snapshot to Start frame, and server-side `/videos` archive storing generated videos together with their generation parameters, referenced images, and referenced voice audio clips (`/videos/refs`). Clicking **Remix** on any Library video or Run History item restores the prompt, settings, images, and audio clips into Compose (backed by server `/videos/refs` and browser IndexedDB across reloads).
 
 ## Getting Started (Express / Node.js)
 
@@ -41,7 +41,7 @@ The `public/api/` directory provides drop-in PHP equivalents for shared hosting 
 - `public/api/pruna.php` — Proxy for Pruna AI health checks, `/v1/files` uploads, `/v1/predictions`, status polling, and authenticated video delivery streaming.
 - `public/api/characters.php` — Server-side character asset and metadata storage.
 - `public/api/sets.php` — Server-side set/location image and metadata storage.
-- `public/api/videos.php` — Server-side `/videos` archive listing, saving, and Pruna/remote video pulling.
+- `public/api/videos.php` — Server-side `/videos` archive listing, saving, Pruna/remote video pulling, and `/videos/refs` archiving for referenced images, audio clips, and generation parameters.
 - `public/api/fetch-media.php` — Server-side media URL fetcher with SSRF checks.
 
 For PHP hosting, place `PRUNA_API_KEY` in the server environment or in `.env` above/inside the web root, and ensure PHP `cURL` is enabled with adequate request limits:
@@ -82,8 +82,9 @@ memory_limit = 256M
 │       ├── gradioClient.ts    # Gradio / run_h3.py API client
 │       ├── characterStore.ts  # Server-synced character profiles
 │       ├── setStore.ts        # Server-synced set/location images
-│       └── serverVideos.ts    # /videos archive client
+│       ├── jobMediaStore.ts   # IndexedDB snapshot cache for job images & audio
+│       └── serverVideos.ts    # /videos & /videos/refs archive client
 ├── characters/                # Stored character metadata & media assets
 ├── sets/                      # Stored set metadata & image assets
-└── videos/                    # Archived MP4s, thumbnails, and metadata
+└── videos/                    # Archived MP4s, thumbnails, refs/ (images & audio), and metadata
 ```

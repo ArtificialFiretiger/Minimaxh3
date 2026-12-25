@@ -1,4 +1,11 @@
-import type { ServerVideoRecord } from '../types';
+import type {
+  ArchivedAssetInfo,
+  ArchivedGenerationMedia,
+  GenerationMedia,
+  GenerationParams,
+  LocalMediaFile,
+  ServerVideoRecord,
+} from '../types';
 
 export type ServerVideoBackend = 'express' | 'php';
 
@@ -281,4 +288,166 @@ export async function deleteServerVideo(name: string): Promise<void> {
       typeof json?.error === 'string' ? json.error : `Delete failed (HTTP ${res.status}).`
     );
   }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode referenced media asset.'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read referenced media asset.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function encodeRefAsset(media: LocalMediaFile | null, fallbackType: string) {
+  if (!media) return null;
+  return {
+    name: media.name,
+    type: media.type || media.file.type || fallbackType,
+    dataUrl: await blobToDataUrl(media.file),
+  };
+}
+
+export async function uploadServerVideoRefs(options: {
+  name: string;
+  params?: GenerationParams | null;
+  media?: GenerationMedia | null;
+}): Promise<ServerVideoRecord | null> {
+  const { name, params, media } = options;
+  if (!name) return null;
+
+  const backend = await detectServerBackend();
+  const endpoint =
+    backend === 'php' ? resolveRelativeUrl('api/videos.php') : '/api/videos/refs';
+
+  let mediaPayload: {
+    startFrame: { name: string; type: string; dataUrl: string } | null;
+    endFrame: { name: string; type: string; dataUrl: string } | null;
+    references: Array<{ name: string; type: string; dataUrl: string } | null>;
+    voices: Array<{ name: string; type: string; dataUrl: string } | null>;
+  } | null = null;
+
+  if (media) {
+    const [startFrame, endFrame, references, voices] = await Promise.all([
+      encodeRefAsset(media.startFrame, 'image/png'),
+      encodeRefAsset(media.endFrame, 'image/png'),
+      Promise.all(
+        Array.from({ length: 9 }, (_, i) => encodeRefAsset(media.references[i] ?? null, 'image/png'))
+      ),
+      Promise.all(
+        Array.from({ length: 3 }, (_, i) => encodeRefAsset(media.voices[i] ?? null, 'audio/wav'))
+      ),
+    ]);
+    mediaPayload = { startFrame, endFrame, references, voices };
+  }
+
+  const payload =
+    backend === 'php'
+      ? {
+          action: 'refs',
+          name,
+          params: params ?? null,
+          media: mediaPayload,
+        }
+      : {
+          name,
+          params: params ?? null,
+          media: mediaPayload,
+        };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.video) {
+    throw new Error(
+      typeof json?.error === 'string'
+        ? json.error
+        : `Failed to archive referenced media (HTTP ${res.status}).`
+    );
+  }
+  return json.video as ServerVideoRecord;
+}
+
+async function hydrateSingleArchivedAsset(
+  asset: ArchivedAssetInfo | null | undefined,
+  fallbackName: string,
+  fallbackMime: string
+): Promise<LocalMediaFile | null> {
+  if (!asset || !asset.url) return null;
+  try {
+    const absUrl = toAbsoluteServerUrl(asset.url);
+    const res = await fetch(absUrl, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const mime = asset.type || blob.type || fallbackMime;
+    const file = new File([blob], asset.name || fallbackName, { type: mime });
+    return {
+      file,
+      previewUrl: URL.createObjectURL(file),
+      name: asset.name || file.name,
+      size: file.size || asset.size,
+      type: mime,
+      serverUrl: asset.url,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function hydrateArchivedMedia(
+  refs: ArchivedGenerationMedia | null | undefined
+): Promise<GenerationMedia> {
+  const empty: GenerationMedia = {
+    startFrame: null,
+    endFrame: null,
+    references: Array.from({ length: 9 }, () => null),
+    voices: Array.from({ length: 3 }, () => null),
+    customLoraFile: null,
+  };
+  if (!refs) return empty;
+
+  const [startFrame, endFrame, references, voices] = await Promise.all([
+    hydrateSingleArchivedAsset(refs.startFrame, 'start-frame.png', 'image/png'),
+    hydrateSingleArchivedAsset(refs.endFrame, 'end-frame.png', 'image/png'),
+    Promise.all(
+      Array.from({ length: 9 }, (_, i) =>
+        hydrateSingleArchivedAsset(refs.references?.[i], `reference-${i + 1}.png`, 'image/png')
+      )
+    ),
+    Promise.all(
+      Array.from({ length: 3 }, (_, i) =>
+        hydrateSingleArchivedAsset(refs.voices?.[i], `voice-${i + 1}.wav`, 'audio/wav')
+      )
+    ),
+  ]);
+
+  return {
+    startFrame,
+    endFrame,
+    references,
+    voices,
+    customLoraFile: null,
+  };
+}
+
+export function countArchivedMedia(refs: ArchivedGenerationMedia | null | undefined): {
+  images: number;
+  audios: number;
+} {
+  if (!refs) return { images: 0, audios: 0 };
+  const images =
+    (refs.startFrame ? 1 : 0) +
+    (refs.endFrame ? 1 : 0) +
+    (Array.isArray(refs.references) ? refs.references.filter(Boolean).length : 0);
+  const audios = Array.isArray(refs.voices) ? refs.voices.filter(Boolean).length : 0;
+  return { images, audios };
 }

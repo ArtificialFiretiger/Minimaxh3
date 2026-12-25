@@ -6,6 +6,8 @@ header('Cache-Control: no-store');
 
 const H3_MAX_VIDEO_BYTES = 262144000; // 250 MB
 const H3_MAX_THUMB_BYTES = 4194304;   // 4 MB
+const H3_REF_MAX_IMAGE_BYTES = 26214400; // 25 MB
+const H3_REF_MAX_AUDIO_BYTES = 36700160; // 35 MB
 const H3_MAX_REDIRECTS = 3;
 
 function jsonResponse(int $status, array $payload): void {
@@ -24,13 +26,24 @@ function getBaseWebPath(): string {
     return rtrim($appRoot, '/');
 }
 
-function ensureDirectories(string $videosDir, string $thumbsDir, string $metaDir): void {
-    foreach ([$videosDir, $thumbsDir, $metaDir] as $dir) {
+function ensureDirectories(string $videosDir, string $thumbsDir, string $metaDir, string $refsDir): void {
+    foreach ([$videosDir, $thumbsDir, $metaDir, $refsDir] as $dir) {
         if (!is_dir($dir)) {
             if (!@mkdir($dir, 0755, true) && !is_dir($dir)) {
                 jsonResponse(500, ['error' => 'Unable to create server videos directory.']);
             }
         }
+    }
+    $refsHtaccess = $refsDir . '/.htaccess';
+    if (!is_file($refsHtaccess)) {
+        @file_put_contents(
+            $refsHtaccess,
+            "Options -Indexes\n<FilesMatch \"\\.(php|phtml|phar|cgi|pl|py|sh)$\">\n  Require all denied\n</FilesMatch>\n"
+        );
+    }
+    $metaHtaccess = $metaDir . '/.htaccess';
+    if (!is_file($metaHtaccess)) {
+        @file_put_contents($metaHtaccess, "Options -Indexes\nRequire all denied\n");
     }
 }
 
@@ -272,7 +285,222 @@ function readMeta(string $metaDir, string $videoName): array {
 function writeMeta(string $metaDir, string $videoName, array $meta): void {
     $stem = pathinfo($videoName, PATHINFO_FILENAME);
     $metaPath = $metaDir . '/' . $stem . '.json';
-    @file_put_contents($metaPath, json_encode($meta, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    $tmpPath = $metaDir . '/.tmp-' . bin2hex(random_bytes(6));
+    if (@file_put_contents($tmpPath, json_encode($meta, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)) !== false) {
+        if (!@rename($tmpPath, $metaPath)) {
+            @unlink($tmpPath);
+        }
+    }
+}
+
+function sanitizeRefOriginalFilename(string $raw, string $fallback): string {
+    $base = basename(str_replace('\\', '/', $raw));
+    $cleaned = preg_replace('/[^a-zA-Z0-9._-]/', '_', $base) ?? '';
+    $cleaned = ltrim($cleaned, '.');
+    $cleaned = substr($cleaned, 0, 80);
+    return ($cleaned !== '' && $cleaned !== '.' && $cleaned !== '..') ? $cleaned : $fallback;
+}
+
+function unlinkConfinedRefFile(string $refsDir, ?string $assetFilename): void {
+    if (!is_string($assetFilename) || $assetFilename === '') {
+        return;
+    }
+    if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/', $assetFilename)) {
+        return;
+    }
+    $realBase = realpath($refsDir);
+    $target = realpath($refsDir . '/' . $assetFilename);
+    if ($realBase === false || $target === false) {
+        return;
+    }
+    if (str_starts_with($target, $realBase . DIRECTORY_SEPARATOR) && is_file($target)) {
+        @unlink($target);
+    }
+}
+
+function collectRefFiles(?array $refs): array {
+    if (!is_array($refs)) {
+        return [];
+    }
+    $files = [];
+    foreach (['startFrame', 'endFrame'] as $single) {
+        if (is_array($refs[$single] ?? null) && !empty($refs[$single]['file'])) {
+            $files[] = (string)$refs[$single]['file'];
+        }
+    }
+    foreach (['references', 'voices'] as $listKey) {
+        if (is_array($refs[$listKey] ?? null)) {
+            foreach ($refs[$listKey] as $item) {
+                if (is_array($item) && !empty($item['file'])) {
+                    $files[] = (string)$item['file'];
+                }
+            }
+        }
+    }
+    return $files;
+}
+
+function decodeRefImageDataUrl(array $media): array {
+    $dataUrl = trim((string)($media['dataUrl'] ?? ''));
+    if (!preg_match('/^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,([A-Za-z0-9+\/=\s]+)$/i', $dataUrl, $m)) {
+        throw new RuntimeException('Unsupported image format in reference upload.');
+    }
+    $sub = strtolower($m[1]);
+    $ext = $sub === 'jpeg' ? 'jpg' : $sub;
+    $mime = 'image/' . ($sub === 'jpg' ? 'jpeg' : $sub);
+    $raw = base64_decode(preg_replace('/\s+/', '', $m[2]) ?? '', true);
+    if ($raw === false || strlen($raw) === 0) {
+        throw new RuntimeException('Empty or corrupt reference image payload.');
+    }
+    if (strlen($raw) > H3_REF_MAX_IMAGE_BYTES) {
+        throw new RuntimeException('Reference image exceeds the 25 MB limit.');
+    }
+    $validMagic = match ($ext) {
+        'png' => str_starts_with($raw, "\x89PNG\r\n\x1a\n"),
+        'jpg' => str_starts_with($raw, "\xff\xd8\xff"),
+        'gif' => str_starts_with($raw, 'GIF87a') || str_starts_with($raw, 'GIF89a'),
+        'bmp' => str_starts_with($raw, 'BM'),
+        'webp' => strlen($raw) >= 12 && substr($raw, 0, 4) === 'RIFF' && substr($raw, 8, 4) === 'WEBP',
+        'avif' => strlen($raw) >= 12 && substr($raw, 4, 4) === 'ftyp' && in_array(substr($raw, 8, 4), ['avif', 'avis', 'mif1'], true),
+        default => false,
+    };
+    if (!$validMagic) {
+        throw new RuntimeException('Reference image content does not match its declared format.');
+    }
+    if (in_array($ext, ['png', 'jpg', 'gif', 'bmp'], true) && @getimagesizefromstring($raw) === false) {
+        throw new RuntimeException('Uploaded reference image could not be verified.');
+    }
+    return [
+        'bytes' => $raw,
+        'ext' => $ext,
+        'mime' => $mime,
+        'name' => sanitizeRefOriginalFilename((string)($media['name'] ?? ''), "reference.{$ext}"),
+        'size' => strlen($raw),
+    ];
+}
+
+function decodeRefAudioDataUrl(array $media): array {
+    $dataUrl = trim((string)($media['dataUrl'] ?? ''));
+    if (!preg_match('/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+\/=\s]+)$/i', $dataUrl, $m)) {
+        throw new RuntimeException('Unsupported audio encoding in reference upload.');
+    }
+    $mime = strtolower($m[1]);
+    $mimeToExt = [
+        'audio/wav' => 'wav',
+        'audio/x-wav' => 'wav',
+        'audio/wave' => 'wav',
+        'audio/vnd.wave' => 'wav',
+        'audio/mpeg' => 'mp3',
+        'audio/mp3' => 'mp3',
+        'audio/mp4' => 'm4a',
+        'audio/x-m4a' => 'm4a',
+        'video/mp4' => 'm4a',
+        'audio/aac' => 'aac',
+        'audio/ogg' => 'ogg',
+        'audio/opus' => 'ogg',
+        'audio/flac' => 'flac',
+        'audio/x-flac' => 'flac',
+        'audio/webm' => 'webm',
+        'video/webm' => 'webm',
+    ];
+    if (!isset($mimeToExt[$mime])) {
+        throw new RuntimeException("Unsupported reference audio MIME type \"{$mime}\".");
+    }
+    $ext = $mimeToExt[$mime];
+    $raw = base64_decode(preg_replace('/\s+/', '', $m[2]) ?? '', true);
+    if ($raw === false || strlen($raw) < 12) {
+        throw new RuntimeException('Empty or corrupt reference audio payload.');
+    }
+    if (strlen($raw) > H3_REF_MAX_AUDIO_BYTES) {
+        throw new RuntimeException('Reference audio exceeds the 35 MB limit.');
+    }
+    $b0 = ord($raw[0]);
+    $b1 = ord($raw[1]);
+    $validMagic = match ($ext) {
+        'wav' => substr($raw, 0, 4) === 'RIFF' && substr($raw, 8, 4) === 'WAVE',
+        'flac' => str_starts_with($raw, 'fLaC'),
+        'ogg' => str_starts_with($raw, 'OggS'),
+        'webm' => str_starts_with($raw, "\x1a\x45\xdf\xa3"),
+        'm4a' => substr($raw, 4, 4) === 'ftyp',
+        'mp3' => str_starts_with($raw, 'ID3') || ($b0 === 0xFF && ($b1 & 0xE0) === 0xE0),
+        'aac' => str_starts_with($raw, 'ADIF') || ($b0 === 0xFF && ($b1 & 0xF0) === 0xF0),
+        default => false,
+    };
+    if (!$validMagic) {
+        throw new RuntimeException('Reference audio content does not match a valid audio stream header.');
+    }
+    return [
+        'bytes' => $raw,
+        'ext' => $ext,
+        'mime' => $mime === 'video/mp4' ? 'audio/mp4' : $mime,
+        'name' => sanitizeRefOriginalFilename((string)($media['name'] ?? ''), "voice.{$ext}"),
+        'size' => strlen($raw),
+    ];
+}
+
+function writeRefAssetFile(string $refsDir, string $stem, string $slot, array $decoded): string {
+    $safeStem = substr(preg_replace('/[^a-zA-Z0-9_-]/', '_', $stem) ?: 'video', 0, 64);
+    $safeSlot = substr(preg_replace('/[^a-zA-Z0-9_-]/', '_', $slot) ?: 'ref', 0, 20);
+    $rand = substr(bin2hex(random_bytes(4)), 0, 8);
+    $filename = "{$safeStem}-{$safeSlot}-{$rand}.{$decoded['ext']}";
+    $destPath = $refsDir . '/' . $filename;
+    $tmpPath = $refsDir . '/.tmp-' . bin2hex(random_bytes(6));
+    if (@file_put_contents($tmpPath, $decoded['bytes']) === false) {
+        throw new RuntimeException("Failed to write reference {$slot} file to server.");
+    }
+    if (!@rename($tmpPath, $destPath)) {
+        @unlink($tmpPath);
+        throw new RuntimeException("Failed to finalize reference {$slot} file on server.");
+    }
+    return $filename;
+}
+
+function formatRefAsset(?array $asset, string $refsDir, string $basePath): ?array {
+    if (!is_array($asset) || empty($asset['file'])) {
+        return null;
+    }
+    $assetFile = (string)$asset['file'];
+    if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/', $assetFile)) {
+        return null;
+    }
+    $full = $refsDir . '/' . $assetFile;
+    if (!is_file($full)) {
+        return null;
+    }
+    return [
+        'url' => $basePath . '/videos/refs/' . rawurlencode($assetFile),
+        'name' => (string)($asset['name'] ?? $assetFile),
+        'type' => (string)($asset['type'] ?? 'application/octet-stream'),
+        'size' => (int)($asset['size'] ?? @filesize($full) ?: 0),
+    ];
+}
+
+function formatVideoRefs(?array $refs, string $refsDir, string $basePath): ?array {
+    if (!is_array($refs)) {
+        return null;
+    }
+    $startFrame = formatRefAsset(is_array($refs['startFrame'] ?? null) ? $refs['startFrame'] : null, $refsDir, $basePath);
+    $endFrame = formatRefAsset(is_array($refs['endFrame'] ?? null) ? $refs['endFrame'] : null, $refsDir, $basePath);
+    $references = [];
+    for ($i = 0; $i < 9; $i++) {
+        $raw = is_array($refs['references'] ?? null) && is_array($refs['references'][$i] ?? null) ? $refs['references'][$i] : null;
+        $references[] = formatRefAsset($raw, $refsDir, $basePath);
+    }
+    $voices = [];
+    for ($i = 0; $i < 3; $i++) {
+        $raw = is_array($refs['voices'] ?? null) && is_array($refs['voices'][$i] ?? null) ? $refs['voices'][$i] : null;
+        $voices[] = formatRefAsset($raw, $refsDir, $basePath);
+    }
+    $hasAny = $startFrame !== null || $endFrame !== null || count(array_filter($references)) > 0 || count(array_filter($voices)) > 0;
+    if (!$hasAny) {
+        return null;
+    }
+    return [
+        'startFrame' => $startFrame,
+        'endFrame' => $endFrame,
+        'references' => $references,
+        'voices' => $voices,
+    ];
 }
 
 function saveThumbnailDataUrl(string $thumbsDir, string $videoName, string $dataUrl): ?string {
@@ -322,11 +550,12 @@ function sniffVideoExtFromFile(string $filePath): ?string {
     return null;
 }
 
-function buildVideoRecord(string $videosDir, string $thumbsDir, string $metaDir, string $name, string $basePath): array {
+function buildVideoRecord(string $videosDir, string $thumbsDir, string $metaDir, string $refsDir, string $name, string $basePath): array {
     $filePath = $videosDir . '/' . $name;
     $meta = readMeta($metaDir, $name);
     $thumbFile = findThumbnailFile($thumbsDir, $name);
     $mtime = @filemtime($filePath) ?: time();
+    $refs = formatVideoRefs(is_array($meta['refs'] ?? null) ? $meta['refs'] : null, $refsDir, $basePath);
     return [
         'name' => $name,
         'url' => $basePath . '/videos/' . rawurlencode($name),
@@ -335,6 +564,8 @@ function buildVideoRecord(string $videosDir, string $thumbsDir, string $metaDir,
         'modifiedAt' => gmdate('c', $mtime),
         'prompt' => is_string($meta['prompt'] ?? null) ? $meta['prompt'] : '',
         'sourceUrl' => is_string($meta['sourceUrl'] ?? null) ? $meta['sourceUrl'] : '',
+        'params' => is_array($meta['params'] ?? null) ? $meta['params'] : null,
+        'refs' => $refs,
     ];
 }
 
@@ -486,7 +717,8 @@ function downloadRemoteVideo(string $rawUrl, string $destPath): array {
 $videosDir = dirname(__DIR__) . '/videos';
 $thumbsDir = $videosDir . '/thumbs';
 $metaDir = $videosDir . '/meta';
-ensureDirectories($videosDir, $thumbsDir, $metaDir);
+$refsDir = $videosDir . '/refs';
+ensureDirectories($videosDir, $thumbsDir, $metaDir, $refsDir);
 $basePath = getBaseWebPath();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -503,7 +735,7 @@ if ($method === 'GET') {
             if (!is_file($full) || !isAllowedVideoName($entry)) {
                 continue;
             }
-            $items[] = buildVideoRecord($videosDir, $thumbsDir, $metaDir, $entry, $basePath);
+            $items[] = buildVideoRecord($videosDir, $thumbsDir, $metaDir, $refsDir, $entry, $basePath);
         }
     }
     usort($items, static fn(array $a, array $b): int => strcmp($b['modifiedAt'], $a['modifiedAt']));
@@ -520,10 +752,14 @@ if ($method === 'DELETE') {
     if ($target === false || $realBase === false || !str_starts_with($target, $realBase . DIRECTORY_SEPARATOR)) {
         jsonResponse(404, ['error' => 'Video not found.']);
     }
+    $existingMeta = readMeta($metaDir, $name);
     @unlink($target);
     $stem = pathinfo($name, PATHINFO_FILENAME);
     foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
         @unlink($thumbsDir . '/' . $stem . '.' . $ext);
+    }
+    foreach (collectRefFiles(is_array($existingMeta['refs'] ?? null) ? $existingMeta['refs'] : null) as $rf) {
+        unlinkConfinedRefFile($refsDir, $rf);
     }
     @unlink($metaDir . '/' . $stem . '.json');
     jsonResponse(200, ['deleted' => $name]);
@@ -531,6 +767,10 @@ if ($method === 'DELETE') {
 
 if ($method === 'POST') {
     $rawBody = file_get_contents('php://input');
+    $contentLength = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if (($rawBody === false || $rawBody === '') && $contentLength > 0) {
+        jsonResponse(413, ['error' => 'Upload payload exceeded PHP server post_max_size limit.']);
+    }
     $body = is_string($rawBody) && $rawBody !== '' ? json_decode($rawBody, true) : [];
     if (!is_array($body)) {
         jsonResponse(400, ['error' => 'Invalid JSON request body.']);
@@ -547,10 +787,14 @@ if ($method === 'POST') {
         if ($target === false || $realBase === false || !str_starts_with($target, $realBase . DIRECTORY_SEPARATOR)) {
             jsonResponse(404, ['error' => 'Video not found.']);
         }
+        $existingMeta = readMeta($metaDir, $name);
         @unlink($target);
         $stem = pathinfo($name, PATHINFO_FILENAME);
         foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
             @unlink($thumbsDir . '/' . $stem . '.' . $ext);
+        }
+        foreach (collectRefFiles(is_array($existingMeta['refs'] ?? null) ? $existingMeta['refs'] : null) as $rf) {
+            unlinkConfinedRefFile($refsDir, $rf);
         }
         @unlink($metaDir . '/' . $stem . '.json');
         jsonResponse(200, ['deleted' => $name]);
@@ -569,6 +813,95 @@ if ($method === 'POST') {
         jsonResponse(200, [
             'thumbnailUrl' => $basePath . '/videos/thumbs/' . rawurlencode($savedThumb),
         ]);
+    }
+
+    if ($action === 'refs') {
+        $name = (string)($body['name'] ?? '');
+        if (!isAllowedVideoName($name) || !is_file($videosDir . '/' . $name)) {
+            jsonResponse(404, ['error' => 'Video not found.']);
+        }
+        $existingMeta = readMeta($metaDir, $name);
+        $stem = pathinfo($name, PATHINFO_FILENAME);
+        $createdFiles = [];
+        $oldFiles = collectRefFiles(is_array($existingMeta['refs'] ?? null) ? $existingMeta['refs'] : null);
+
+        try {
+            $nextParams = is_array($existingMeta['params'] ?? null) ? $existingMeta['params'] : null;
+            if (is_array($body['params'] ?? null)) {
+                $serialized = json_encode($body['params'], JSON_UNESCAPED_SLASHES);
+                if (!is_string($serialized) || strlen($serialized) > 65536) {
+                    throw new RuntimeException('Generation parameters metadata exceeds 64 KB limit.');
+                }
+                $nextParams = $body['params'];
+            }
+
+            $nextRefs = is_array($existingMeta['refs'] ?? null) ? $existingMeta['refs'] : null;
+            $rawMedia = $body['media'] ?? null;
+            if (is_array($rawMedia)) {
+                $saveOne = static function ($raw, string $slot, string $kind) use ($refsDir, $stem, &$createdFiles): ?array {
+                    if (!is_array($raw) || empty($raw['dataUrl']) || !is_string($raw['dataUrl'])) {
+                        return null;
+                    }
+                    $decoded = $kind === 'image' ? decodeRefImageDataUrl($raw) : decodeRefAudioDataUrl($raw);
+                    $savedFile = writeRefAssetFile($refsDir, $stem, $slot, $decoded);
+                    $createdFiles[] = $savedFile;
+                    return [
+                        'file' => $savedFile,
+                        'name' => $decoded['name'],
+                        'type' => $decoded['mime'],
+                        'size' => $decoded['size'],
+                    ];
+                };
+
+                $startFrame = $saveOne($rawMedia['startFrame'] ?? null, 'start', 'image');
+                $endFrame = $saveOne($rawMedia['endFrame'] ?? null, 'end', 'image');
+                $references = [];
+                $rawRefs = is_array($rawMedia['references'] ?? null) ? $rawMedia['references'] : [];
+                for ($i = 0; $i < 9; $i++) {
+                    $references[] = $saveOne($rawRefs[$i] ?? null, 'ref' . ($i + 1), 'image');
+                }
+                $voices = [];
+                $rawVoices = is_array($rawMedia['voices'] ?? null) ? $rawMedia['voices'] : [];
+                for ($i = 0; $i < 3; $i++) {
+                    $voices[] = $saveOne($rawVoices[$i] ?? null, 'voice' . ($i + 1), 'audio');
+                }
+
+                $hasAny = $startFrame !== null || $endFrame !== null || count(array_filter($references)) > 0 || count(array_filter($voices)) > 0;
+                $nextRefs = $hasAny ? [
+                    'startFrame' => $startFrame,
+                    'endFrame' => $endFrame,
+                    'references' => $references,
+                    'voices' => $voices,
+                ] : null;
+            }
+
+            $promptVal = (string)($existingMeta['prompt'] ?? '');
+            if ($promptVal === '' && is_array($nextParams) && is_string($nextParams['scene'] ?? null)) {
+                $promptVal = substr(trim($nextParams['scene']), 0, 2000);
+            }
+
+            $updatedMeta = array_merge($existingMeta, [
+                'prompt' => $promptVal,
+                'params' => $nextParams,
+                'refs' => $nextRefs,
+            ]);
+            writeMeta($metaDir, $name, $updatedMeta);
+
+            if (is_array($rawMedia) && count($oldFiles) > 0) {
+                foreach ($oldFiles as $rf) {
+                    unlinkConfinedRefFile($refsDir, $rf);
+                }
+            }
+
+            jsonResponse(200, [
+                'video' => buildVideoRecord($videosDir, $thumbsDir, $metaDir, $refsDir, $name, $basePath),
+            ]);
+        } catch (Throwable $e) {
+            foreach ($createdFiles as $cf) {
+                unlinkConfinedRefFile($refsDir, $cf);
+            }
+            jsonResponse(400, ['error' => $e->getMessage()]);
+        }
     }
 
     // Default action: pull completed video into server /videos folder
@@ -590,7 +923,7 @@ if ($method === 'POST') {
             }
             jsonResponse(200, [
                 'alreadyExists' => true,
-                'video' => buildVideoRecord($videosDir, $thumbsDir, $metaDir, $entry, $basePath),
+                'video' => buildVideoRecord($videosDir, $thumbsDir, $metaDir, $refsDir, $entry, $basePath),
             ]);
         }
     }
@@ -643,7 +976,7 @@ if ($method === 'POST') {
 
         jsonResponse(200, [
             'alreadyExists' => false,
-            'video' => buildVideoRecord($videosDir, $thumbsDir, $metaDir, $finalName, $basePath),
+            'video' => buildVideoRecord($videosDir, $thumbsDir, $metaDir, $refsDir, $finalName, $basePath),
         ]);
     } catch (Throwable $e) {
         if (is_file($tmpPath)) {

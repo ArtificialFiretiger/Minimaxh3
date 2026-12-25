@@ -40,10 +40,21 @@ import {
   saveSetToServer,
 } from './lib/setStore';
 import {
+  clearJobMediaDb,
+  cloneMediaWithFreshUrls,
+  deleteJobMediaFromDb,
+  hasRemixableMedia,
+  loadJobMediaFromDb,
+  saveJobMediaToDb,
+} from './lib/jobMediaStore';
+import {
+  countArchivedMedia,
   deleteServerVideo,
+  hydrateArchivedMedia,
   isAlreadyServerVideoUrl,
   listServerVideos,
   pullVideoToServer,
+  uploadServerVideoRefs,
 } from './lib/serverVideos';
 import {
   checkConnection,
@@ -492,11 +503,37 @@ export default function App() {
       if (pullingUrlsRef.current.has(remoteUrl)) return;
       pullingUrlsRef.current.add(remoteUrl);
       try {
-        const saved = await pullVideoToServer({
+        let saved = await pullVideoToServer({
           url: remoteUrl,
           filename: pathHint ? basename(pathHint) : undefined,
           prompt: promptText,
         });
+
+        const matchedJob = jobId ? jobsRef.current.find((j) => j.id === jobId) : undefined;
+        let archivedMedia = jobId ? mediaByJobIdRef.current.get(jobId) ?? null : null;
+        if (!archivedMedia && jobId) {
+          archivedMedia = await loadJobMediaFromDb(jobId);
+        }
+
+        const shouldArchiveRefs =
+          Boolean(matchedJob?.params) || hasRemixableMedia(archivedMedia);
+        if (shouldArchiveRefs && (!saved.refs || !saved.params)) {
+          try {
+            const enriched = await uploadServerVideoRefs({
+              name: saved.name,
+              params: matchedJob?.params ?? null,
+              media: hasRemixableMedia(archivedMedia) ? archivedMedia : null,
+            });
+            if (enriched) {
+              saved = enriched;
+            }
+          } catch (refErr) {
+            const refMsg =
+              refErr instanceof Error ? refErr.message : 'Unable to archive reference files.';
+            appendLog('error', `Reference archive: ${refMsg}`);
+          }
+        }
+
         setServerVideos((prev) => {
           const rest = prev.filter((v) => v.name !== saved.name);
           return [saved, ...rest];
@@ -505,9 +542,15 @@ export default function App() {
           updateJob(jobId, {
             serverVideoUrl: saved.url,
             thumbnailUrl: saved.thumbnailUrl,
+            ...(saved.refs ? { archivedRefs: saved.refs } : {}),
           });
         }
-        appendLog('latest', `Saved to /videos/${saved.name}`);
+        const refCounts = countArchivedMedia(saved.refs);
+        const refSuffix =
+          refCounts.images > 0 || refCounts.audios > 0
+            ? ` (archived ${refCounts.images} img, ${refCounts.audios} audio)`
+            : '';
+        appendLog('latest', `Saved to /videos/${saved.name}${refSuffix}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to pull video to /videos.';
         appendLog('error', `Server video archive: ${msg}`);
@@ -1176,6 +1219,13 @@ export default function App() {
         `Starting (${activeProvider === 'pruna' ? 'Pruna AI' : 'Gradio'}) · ${jobParams.resolution} · ${jobParams.duration}`
       );
 
+      // Keep a snapshot of submitted images & audio for Remix and server /videos/refs archiving
+      const submittedSnapshot = cloneMediaSnapshot(jobMedia);
+      if (hasRemixableMedia(submittedSnapshot) || submittedSnapshot.customLoraFile) {
+        mediaByJobIdRef.current.set(jobId, submittedSnapshot);
+        void saveJobMediaToDb(jobId, submittedSnapshot);
+      }
+
       try {
         if (activeProvider === 'pruna') {
           const prunaRes = await startPrunaGeneration(
@@ -1192,8 +1242,6 @@ export default function App() {
               onDebugLog: (msg) => appendLog('debug', msg),
             }
           );
-
-          mediaByJobIdRef.current.delete(jobId);
 
           if (prunaRes.dryRun) {
             const dryMsg = `Debug dry run (${prunaRes.model}): prediction NOT sent · ${prunaRes.uploadedImages} img, ${prunaRes.uploadedAudios} audio · inspect cURL log below.`;
@@ -1255,9 +1303,6 @@ export default function App() {
             appendLog('upload', msg);
           }
         );
-
-        // Once uploaded & handed to backend, release in-memory File references
-        mediaByJobIdRef.current.delete(jobId);
 
         if (result.video) {
           const resolved = resolveMediaUrl(baseUrl, result.video);
@@ -1424,6 +1469,7 @@ export default function App() {
       snapshot.voices.some(Boolean);
     if (hasAnyMedia) {
       mediaByJobIdRef.current.set(jobId, snapshot);
+      void saveJobMediaToDb(jobId, snapshot);
     }
 
     const queuedRecord = buildJobRecord(jobId, 'queued', 'Waiting in queue...');
@@ -1902,13 +1948,99 @@ export default function App() {
     );
   }, []);
 
-  const handleRemixJob = useCallback((job: JobRecord) => {
-    setParams({ ...job.params });
-    setActiveTab('compose');
-  }, []);
+  const handleRemixJob = useCallback(
+    async (job: JobRecord) => {
+      setParams({ ...job.params });
+      setActiveTab('compose');
+
+      let restored: GenerationMedia | null = null;
+      const inMem = mediaByJobIdRef.current.get(job.id);
+      if (inMem && hasRemixableMedia(inMem)) {
+        restored = cloneMediaWithFreshUrls(inMem);
+      }
+
+      if (!restored) {
+        const fromDb = await loadJobMediaFromDb(job.id);
+        if (fromDb && hasRemixableMedia(fromDb)) {
+          restored = fromDb;
+        }
+      }
+
+      if (!restored) {
+        const serverMatch = job.serverVideoUrl
+          ? serverVideos.find((v) => v.url === job.serverVideoUrl)
+          : undefined;
+        const archiveRefs = job.archivedRefs || serverMatch?.refs || null;
+        if (archiveRefs) {
+          restored = await hydrateArchivedMedia(archiveRefs);
+        }
+      }
+
+      const nextMedia = restored ?? createEmptyMedia();
+      setMedia(nextMedia);
+
+      const imgCount =
+        (nextMedia.startFrame ? 1 : 0) +
+        (nextMedia.endFrame ? 1 : 0) +
+        nextMedia.references.filter(Boolean).length;
+      const audioCount = nextMedia.voices.filter(Boolean).length;
+      const expectedAny =
+        job.hasStartFrame || job.hasEndFrame || job.referenceCount > 0 || job.voiceCount > 0;
+
+      if (imgCount > 0 || audioCount > 0) {
+        appendLog(
+          'system',
+          `Remixed job: loaded ${imgCount} image${imgCount === 1 ? '' : 's'} and ${audioCount} audio clip${audioCount === 1 ? '' : 's'} into Compose.`
+        );
+      } else if (expectedAny) {
+        appendLog(
+          'system',
+          'Remixed job settings. Original reference files were not archived for this older run.'
+        );
+      }
+    },
+    [serverVideos, appendLog]
+  );
+
+  const handleRemixServerVideo = useCallback(
+    async (video: ServerVideoRecord) => {
+      if (video.params) {
+        setParams({ ...DEFAULT_PARAMS, ...video.params });
+      } else if (video.prompt) {
+        setParams((prev) => ({
+          ...prev,
+          scene: video.prompt,
+          finalPromptEdited: false,
+        }));
+      }
+      setActiveTab('compose');
+
+      const restored = await hydrateArchivedMedia(video.refs);
+      setMedia(restored);
+
+      const imgCount =
+        (restored.startFrame ? 1 : 0) +
+        (restored.endFrame ? 1 : 0) +
+        restored.references.filter(Boolean).length;
+      const audioCount = restored.voices.filter(Boolean).length;
+      if (imgCount > 0 || audioCount > 0) {
+        appendLog(
+          'system',
+          `Remixed ${video.name}: loaded ${imgCount} image${imgCount === 1 ? '' : 's'} and ${audioCount} audio clip${audioCount === 1 ? '' : 's'}.`
+        );
+      } else {
+        appendLog(
+          'system',
+          `Remixed ${video.name} prompt into Compose (no archived reference media on this video).`
+        );
+      }
+    },
+    [appendLog]
+  );
 
   const handleDeleteJob = useCallback((id: string) => {
     mediaByJobIdRef.current.delete(id);
+    void deleteJobMediaFromDb(id);
     setQueuedJobIds((prev) => prev.filter((qid) => qid !== id));
     setJobs((prev) => prev.filter((j) => j.id !== id));
     if (selectedJobIdRef.current === id) {
@@ -2148,6 +2280,7 @@ export default function App() {
             onDeleteServerVideo={handleDeleteServerVideo}
             onServerThumbnailSaved={handleServerThumbnailSaved}
             onWatchServerVideo={handleWatchServerVideo}
+            onRemixServerVideo={handleRemixServerVideo}
             onSnapshotStartFrame={handleSnapshotStartFrame}
             onWatch={handleWatchJob}
             onRemix={handleRemixJob}
@@ -2155,6 +2288,7 @@ export default function App() {
             onClearAll={() => {
               clearAdvanceTimer();
               mediaByJobIdRef.current.clear();
+              void clearJobMediaDb();
               setQueuedJobIds([]);
               setJobs([]);
               setSelectedJobId(null);

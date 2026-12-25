@@ -117,6 +117,20 @@ export interface StatusLogEntry {
   message: string;
 }
 
+export interface ArchivedAssetInfo {
+  url: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+export interface ArchivedGenerationMedia {
+  startFrame: ArchivedAssetInfo | null;
+  endFrame: ArchivedAssetInfo | null;
+  references: Array<ArchivedAssetInfo | null>; // Length 9
+  voices: Array<ArchivedAssetInfo | null>; // Length 3
+}
+
 export interface ServerVideoRecord {
   name: string;
   url: string;
@@ -125,6 +139,8 @@ export interface ServerVideoRecord {
   modifiedAt: string;
   prompt: string;
   sourceUrl: string;
+  params?: GenerationParams | null;
+  refs?: ArchivedGenerationMedia | null;
 }
 
 export interface JobRecord {
@@ -148,6 +164,7 @@ export interface JobRecord {
   referenceCount: number;
   voiceCount: number;
   hasCustomLoraFile?: boolean;
+  archivedRefs?: ArchivedGenerationMedia | null;
 }
 
 export interface ConnectionInfo {

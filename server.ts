@@ -23,6 +23,7 @@ const MAX_THUMB_BYTES = 4 * 1024 * 1024;
 const VIDEOS_DIR = path.resolve(__dirname, 'videos');
 const THUMBS_DIR = path.join(VIDEOS_DIR, 'thumbs');
 const META_DIR = path.join(VIDEOS_DIR, 'meta');
+const REFS_DIR = path.join(VIDEOS_DIR, 'refs');
 
 const MAX_CHAR_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_CHAR_AUDIO_BYTES = 35 * 1024 * 1024;
@@ -255,6 +256,7 @@ async function ensureVideoDirs(): Promise<void> {
   await fs.mkdir(VIDEOS_DIR, { recursive: true });
   await fs.mkdir(THUMBS_DIR, { recursive: true });
   await fs.mkdir(META_DIR, { recursive: true });
+  await fs.mkdir(REFS_DIR, { recursive: true });
 }
 
 function videoStem(name: string): string {
@@ -275,14 +277,119 @@ async function findThumbFile(videoName: string): Promise<string | null> {
   return null;
 }
 
+interface StoredVideoRefAsset {
+  file: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+interface StoredVideoRefs {
+  startFrame: StoredVideoRefAsset | null;
+  endFrame: StoredVideoRefAsset | null;
+  references: Array<StoredVideoRefAsset | null>;
+  voices: Array<StoredVideoRefAsset | null>;
+}
+
 interface VideoSidecarMeta {
   prompt?: string;
   sourceUrl?: string;
   createdAt?: string;
+  params?: Record<string, unknown> | null;
+  refs?: StoredVideoRefs | null;
+}
+
+async function unlinkConfinedVideoRef(assetFile: string | null | undefined): Promise<void> {
+  if (!assetFile || !isAllowedCharacterAssetName(assetFile)) return;
+  const resolved = path.resolve(REFS_DIR, assetFile);
+  if (!resolved.startsWith(REFS_DIR + path.sep)) return;
+  await fs.unlink(resolved).catch(() => {});
+}
+
+function collectStoredRefFiles(refs: StoredVideoRefs | null | undefined): string[] {
+  if (!refs) return [];
+  const files: string[] = [];
+  if (refs.startFrame?.file) files.push(refs.startFrame.file);
+  if (refs.endFrame?.file) files.push(refs.endFrame.file);
+  if (Array.isArray(refs.references)) {
+    for (const r of refs.references) {
+      if (r?.file) files.push(r.file);
+    }
+  }
+  if (Array.isArray(refs.voices)) {
+    for (const v of refs.voices) {
+      if (v?.file) files.push(v.file);
+    }
+  }
+  return files;
+}
+
+async function writeVideoRefAssetFile(
+  stem: string,
+  slot: string,
+  decoded: { bytes: Buffer; ext: string }
+): Promise<string> {
+  const safeStem = stem.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'video';
+  const safeSlot = slot.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 20) || 'ref';
+  const rand = crypto.randomBytes(4).toString('hex');
+  const filename = `${safeStem}-${safeSlot}-${rand}.${decoded.ext}`;
+  const destPath = path.resolve(REFS_DIR, filename);
+  if (!destPath.startsWith(REFS_DIR + path.sep)) {
+    throw new Error('Invalid reference asset path.');
+  }
+  const tmpPath = path.resolve(REFS_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+  await fs.writeFile(tmpPath, decoded.bytes);
+  try {
+    await fs.rename(tmpPath, destPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  return filename;
+}
+
+async function formatVideoRefAsset(asset: StoredVideoRefAsset | null | undefined) {
+  if (!asset || !isAllowedCharacterAssetName(asset.file)) return null;
+  try {
+    const target = path.resolve(REFS_DIR, asset.file);
+    if (!target.startsWith(REFS_DIR + path.sep)) return null;
+    const stat = await fs.stat(target);
+    if (!stat.isFile()) return null;
+    return {
+      url: `/videos/refs/${encodeURIComponent(asset.file)}`,
+      name: asset.name || asset.file,
+      type: asset.type || 'application/octet-stream',
+      size: asset.size || stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function formatVideoRefs(refs: StoredVideoRefs | null | undefined) {
+  if (!refs) return null;
+  const [startFrame, endFrame, references, voices] = await Promise.all([
+    formatVideoRefAsset(refs.startFrame),
+    formatVideoRefAsset(refs.endFrame),
+    Promise.all(
+      Array.from({ length: 9 }, (_, i) => formatVideoRefAsset(refs.references?.[i]))
+    ),
+    Promise.all(
+      Array.from({ length: 3 }, (_, i) => formatVideoRefAsset(refs.voices?.[i]))
+    ),
+  ]);
+  const hasAny =
+    Boolean(startFrame) ||
+    Boolean(endFrame) ||
+    references.some(Boolean) ||
+    voices.some(Boolean);
+  if (!hasAny) return null;
+  return { startFrame, endFrame, references, voices };
 }
 
 async function readVideoMeta(videoName: string): Promise<VideoSidecarMeta> {
-  const metaPath = path.join(META_DIR, `${videoStem(videoName)}.json`);
+  const metaPath = path.resolve(META_DIR, `${videoStem(videoName)}.json`);
+  if (!metaPath.startsWith(META_DIR + path.sep)) return {};
   try {
     const raw = await fs.readFile(metaPath, 'utf8');
     const parsed = JSON.parse(raw);
@@ -293,8 +400,16 @@ async function readVideoMeta(videoName: string): Promise<VideoSidecarMeta> {
 }
 
 async function writeVideoMeta(videoName: string, meta: VideoSidecarMeta): Promise<void> {
-  const metaPath = path.join(META_DIR, `${videoStem(videoName)}.json`);
-  await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+  const metaPath = path.resolve(META_DIR, `${videoStem(videoName)}.json`);
+  if (!metaPath.startsWith(META_DIR + path.sep)) return;
+  const tmpPath = path.resolve(META_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+  await fs.writeFile(tmpPath, JSON.stringify(meta, null, 2), 'utf8');
+  try {
+    await fs.rename(tmpPath, metaPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 async function saveThumbDataUrl(videoName: string, dataUrl: string): Promise<string | null> {
@@ -322,6 +437,7 @@ async function buildVideoRecord(name: string) {
     readVideoMeta(name),
     findThumbFile(name),
   ]);
+  const refs = await formatVideoRefs(meta.refs);
   return {
     name,
     url: `/videos/${encodeURIComponent(name)}`,
@@ -330,6 +446,8 @@ async function buildVideoRecord(name: string) {
     modifiedAt: stat.mtime.toISOString(),
     prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
     sourceUrl: typeof meta.sourceUrl === 'string' ? meta.sourceUrl : '',
+    params: meta.params && typeof meta.params === 'object' ? meta.params : null,
+    refs,
   };
 }
 
@@ -1048,6 +1166,7 @@ async function startServer() {
   await ensureSetDirs();
   const app = express();
   app.use('/api/fetch-media', express.json({ limit: '64kb' }));
+  app.use('/api/videos/refs', express.json({ limit: '120mb' }));
   app.use('/api/videos', express.json({ limit: '6mb' }));
   app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '70mb' }));
   app.use(['/api/sets', '/h3minimax/api/sets'], express.json({ limit: '40mb' }));
@@ -1304,6 +1423,114 @@ async function startServer() {
     }
   });
 
+  app.post('/api/videos/refs', async (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!isAllowedVideoName(name)) {
+      res.status(400).json({ error: 'Invalid video filename.' });
+      return;
+    }
+    const targetPath = path.resolve(VIDEOS_DIR, name);
+    if (!targetPath.startsWith(VIDEOS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid video filename.' });
+      return;
+    }
+
+    try {
+      await fs.access(targetPath);
+    } catch {
+      res.status(404).json({ error: 'Video not found.' });
+      return;
+    }
+
+    await ensureVideoDirs();
+    const existingMeta = await readVideoMeta(name);
+    const stem = videoStem(name);
+    const createdFiles: string[] = [];
+    const oldFiles = collectStoredRefFiles(existingMeta.refs);
+
+    try {
+      const nextParams =
+        req.body?.params && typeof req.body.params === 'object' && !Array.isArray(req.body.params)
+          ? (() => {
+              const serialized = JSON.stringify(req.body.params);
+              if (serialized.length > 65536) {
+                throw new Error('Generation parameters metadata exceeds 64 KB limit.');
+              }
+              return JSON.parse(serialized) as Record<string, unknown>;
+            })()
+          : existingMeta.params ?? null;
+
+      let nextRefs: StoredVideoRefs | null = existingMeta.refs ?? null;
+      const rawMedia = req.body?.media;
+      if (rawMedia && typeof rawMedia === 'object' && !Array.isArray(rawMedia)) {
+        const saveOne = async (
+          raw: unknown,
+          slot: string,
+          kind: 'image' | 'audio'
+        ): Promise<StoredVideoRefAsset | null> => {
+          if (!raw || typeof raw !== 'object') return null;
+          const obj = raw as { dataUrl?: unknown };
+          if (typeof obj.dataUrl !== 'string' || !obj.dataUrl.trim()) return null;
+          const decoded =
+            kind === 'image'
+              ? decodeCharacterImageDataUrl(raw)
+              : decodeCharacterAudioDataUrl(raw);
+          const savedFile = await writeVideoRefAssetFile(stem, slot, decoded);
+          createdFiles.push(savedFile);
+          return {
+            file: savedFile,
+            name: decoded.name,
+            type: decoded.mime,
+            size: decoded.size,
+          };
+        };
+
+        const startFrame = await saveOne(rawMedia.startFrame, 'start', 'image');
+        const endFrame = await saveOne(rawMedia.endFrame, 'end', 'image');
+        const references: Array<StoredVideoRefAsset | null> = [];
+        const rawRefs = Array.isArray(rawMedia.references) ? rawMedia.references : [];
+        for (let i = 0; i < 9; i++) {
+          references.push(await saveOne(rawRefs[i], `ref${i + 1}`, 'image'));
+        }
+        const voices: Array<StoredVideoRefAsset | null> = [];
+        const rawVoices = Array.isArray(rawMedia.voices) ? rawMedia.voices : [];
+        for (let i = 0; i < 3; i++) {
+          voices.push(await saveOne(rawVoices[i], `voice${i + 1}`, 'audio'));
+        }
+
+        const hasAny =
+          Boolean(startFrame) ||
+          Boolean(endFrame) ||
+          references.some(Boolean) ||
+          voices.some(Boolean);
+        nextRefs = hasAny ? { startFrame, endFrame, references, voices } : null;
+      }
+
+      const scenePrompt =
+        !existingMeta.prompt && nextParams && typeof nextParams.scene === 'string'
+          ? nextParams.scene.trim().slice(0, 2000)
+          : existingMeta.prompt || '';
+
+      await writeVideoMeta(name, {
+        ...existingMeta,
+        prompt: scenePrompt,
+        params: nextParams,
+        refs: nextRefs,
+      });
+
+      if (rawMedia && typeof rawMedia === 'object' && oldFiles.length > 0) {
+        await Promise.all(oldFiles.map((f) => unlinkConfinedVideoRef(f)));
+      }
+
+      res.json({ video: await buildVideoRecord(name) });
+    } catch (err) {
+      await Promise.all(createdFiles.map((f) => unlinkConfinedVideoRef(f)));
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save referenced media.',
+      });
+    }
+  });
+
   app.delete('/api/videos/:name', async (req, res) => {
     const name = path.basename(req.params.name || '');
     if (!isAllowedVideoName(name)) {
@@ -1316,11 +1543,13 @@ async function startServer() {
       return;
     }
     try {
+      const existingMeta = await readVideoMeta(name);
       await fs.unlink(targetPath);
       const stem = videoStem(name);
       for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
         await fs.unlink(path.join(THUMBS_DIR, `${stem}.${ext}`)).catch(() => {});
       }
+      await Promise.all(collectStoredRefFiles(existingMeta.refs).map((f) => unlinkConfinedVideoRef(f)));
       await fs.unlink(path.join(META_DIR, `${stem}.json`)).catch(() => {});
       res.json({ deleted: name });
     } catch {
