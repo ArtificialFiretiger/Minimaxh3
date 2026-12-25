@@ -1,0 +1,1482 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ActiveTab,
+  AiProgressPayload,
+  CharacterProfile,
+  ConnectionInfo,
+  ExamplePrompt,
+  GenerationMedia,
+  GenerationParams,
+  JobRecord,
+  JobStatus,
+  LocalMediaFile,
+  StatusLogEntry,
+} from './types';
+import { DEFAULT_ENDPOINT_URL, DEFAULT_PARAMS, STORAGE_KEYS } from './lib/gradioConfig';
+import {
+  cloneLocalMedia,
+  deleteCharacterFromDb,
+  loadCharactersFromDb,
+  saveCharacterToDb,
+} from './lib/characterStore';
+import {
+  checkConnection,
+  createSessionHash,
+  fetchAiProgress,
+  formatElapsed,
+  getDirectVideoUrl,
+  inferStatusFromMessage,
+  loadLatestVideo,
+  normalizeBaseUrl,
+  pollJob,
+  resolveMediaUrl,
+  startGeneration,
+  stopGeneration,
+} from './lib/gradioClient';
+import { TopBar } from './components/TopBar';
+import { ComposerPanel } from './components/ComposerPanel';
+import { MonitorPanel } from './components/MonitorPanel';
+import { CharactersView } from './components/CharactersView';
+import { LibraryView } from './components/LibraryView';
+import { SchemaView } from './components/SchemaView';
+import { EndpointModal } from './components/EndpointModal';
+
+interface JobBaseline {
+  finished: number;
+  started: number;
+  video: string | null;
+  sawActive: boolean;
+  inactivePolls: number;
+}
+
+function createEmptyMedia(): GenerationMedia {
+  return {
+    startFrame: null,
+    endFrame: null,
+    references: Array.from({ length: 9 }, () => null),
+    voices: Array.from({ length: 3 }, () => null),
+    customLoraFile: null,
+  };
+}
+
+function cloneMediaSnapshot(media: GenerationMedia): GenerationMedia {
+  return {
+    startFrame: media.startFrame,
+    endFrame: media.endFrame,
+    references: [...media.references],
+    voices: [...media.voices],
+    customLoraFile: media.customLoraFile,
+  };
+}
+
+function readStoredEndpoint(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.endpointUrl);
+    return saved ? normalizeBaseUrl(saved) : DEFAULT_ENDPOINT_URL;
+  } catch {
+    return DEFAULT_ENDPOINT_URL;
+  }
+}
+
+function readStoredJobs(): JobRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.jobs);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+function readStoredDraft(): GenerationParams {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.draftParams);
+    if (!raw) return DEFAULT_PARAMS;
+    return { ...DEFAULT_PARAMS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_PARAMS;
+  }
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function basename(filePath: string | null | undefined): string {
+  if (!filePath) return '';
+  return filePath.split('/').pop() || filePath;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('compose');
+  const [endpointModalOpen, setEndpointModalOpen] = useState(false);
+
+  const [sessionHash] = useState<string>(() => createSessionHash());
+
+  // Polling & job lifecycle refs (decoupled from UI selection so browsing history never breaks tracking)
+  const pollStateRef = useRef<unknown>(0);
+  const pollInFlightRef = useRef<boolean>(false);
+  const lastLoggedMessageRef = useRef<string>('');
+  const runStartedAtRef = useRef<number | null>(null);
+  const runningJobIdRef = useRef<string | null>(null);
+  const activeJobFinalizedRef = useRef<boolean>(false);
+  const jobBaselineRef = useRef<JobBaseline>({
+    finished: 0,
+    started: 0,
+    video: null,
+    sawActive: false,
+    inactivePolls: 0,
+  });
+  const dispatchingRef = useRef<boolean>(false);
+  const advanceTimerRef = useRef<number | null>(null);
+  const mediaByJobIdRef = useRef<Map<string, GenerationMedia>>(new Map());
+  const queueNoticeTimerRef = useRef<number | null>(null);
+
+  const [connection, setConnection] = useState<ConnectionInfo>(() => ({
+    baseUrl: readStoredEndpoint(),
+    status: 'unknown',
+    latencyMs: null,
+    endpointCount: null,
+    lastCheckedAt: null,
+    errorMessage: null,
+  }));
+
+  const [params, setParams] = useState<GenerationParams>(() => readStoredDraft());
+  const [media, setMedia] = useState<GenerationMedia>(() => createEmptyMedia());
+  const [initialJobs] = useState<JobRecord[]>(() => readStoredJobs());
+  const [jobs, setJobs] = useState<JobRecord[]>(initialJobs);
+  const [queuedJobIds, setQueuedJobIds] = useState<string[]>(() =>
+    initialJobs
+      .filter((j) => j.status === 'queued')
+      .map((j) => j.id)
+      .reverse()
+  );
+  const [autoRunQueue, setAutoRunQueue] = useState<boolean>(true);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  const [characters, setCharacters] = useState<CharacterProfile[]>([]);
+  const [startFrameToken, setStartFrameToken] = useState<number>(0);
+
+  // Refs synced with latest state for stable timers/callbacks
+  const jobsRef = useRef<JobRecord[]>(jobs);
+  const queuedJobIdsRef = useRef<string[]>(queuedJobIds);
+  const autoRunQueueRef = useRef<boolean>(autoRunQueue);
+  const baseUrlRef = useRef<string>(connection.baseUrl);
+  const runPollRef = useRef<() => Promise<void>>(async () => {});
+  const runQueuedByIdRef = useRef<(jobId: string) => void>(() => {});
+
+  useEffect(() => {
+    jobsRef.current = jobs;
+  }, [jobs]);
+  useEffect(() => {
+    queuedJobIdsRef.current = queuedJobIds;
+  }, [queuedJobIds]);
+  useEffect(() => {
+    autoRunQueueRef.current = autoRunQueue;
+  }, [autoRunQueue]);
+  useEffect(() => {
+    baseUrlRef.current = connection.baseUrl;
+  }, [connection.baseUrl]);
+
+  const [status, setStatus] = useState<JobStatus>('idle');
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [submitLabel, setSubmitLabel] = useState<string>('Submitting...');
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoPath, setVideoPath] = useState<string | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  const [autoPoll, setAutoPoll] = useState<boolean>(false);
+  const [isPolling, setIsPolling] = useState<boolean>(false);
+  const [progress, setProgress] = useState<AiProgressPayload | null>(null);
+  const [logs, setLogs] = useState<StatusLogEntry[]>([]);
+
+  const selectedJobIdRef = useRef<string | null>(selectedJobId);
+  useEffect(() => {
+    selectedJobIdRef.current = selectedJobId;
+  }, [selectedJobId]);
+
+  const clearAdvanceTimer = useCallback(() => {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+  }, []);
+
+  const showQueueNotice = useCallback((message: string) => {
+    setQueueNotice(message);
+    if (queueNoticeTimerRef.current) {
+      window.clearTimeout(queueNoticeTimerRef.current);
+    }
+    queueNoticeTimerRef.current = window.setTimeout(() => {
+      setQueueNotice(null);
+    }, 2800);
+  }, []);
+
+  // Persist jobs, draft params, and endpoint URL in localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.endpointUrl, connection.baseUrl);
+    } catch {
+      // storage unavailable
+    }
+  }, [connection.baseUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.jobs, JSON.stringify(jobs.slice(0, 80)));
+    } catch {
+      // storage unavailable
+    }
+  }, [jobs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.draftParams, JSON.stringify(params));
+    } catch {
+      // storage unavailable
+    }
+  }, [params]);
+
+  const appendLog = useCallback((source: StatusLogEntry['source'], message: string) => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    if (source === 'poll' && lastLoggedMessageRef.current === trimmed) return;
+    lastLoggedMessageRef.current = trimmed;
+    setLogs((prev) => [
+      {
+        id: makeId('log'),
+        timestamp: new Date().toISOString(),
+        source,
+        message: trimmed,
+      },
+      ...prev.slice(0, 149),
+    ]);
+  }, []);
+
+  const updateJob = useCallback((id: string, patch: Partial<JobRecord>) => {
+    setJobs((prev) =>
+      prev.map((j) => (j.id === id ? { ...j, ...patch, updatedAt: new Date().toISOString() } : j))
+    );
+  }, []);
+
+  const scheduleNextQueuedJob = useCallback(() => {
+    clearAdvanceTimer();
+    if (!autoRunQueueRef.current) return;
+    if (queuedJobIdsRef.current.length === 0) return;
+    advanceTimerRef.current = window.setTimeout(() => {
+      advanceTimerRef.current = null;
+      if (!autoRunQueueRef.current) return;
+      if (dispatchingRef.current || runningJobIdRef.current) return;
+      const nextId = queuedJobIdsRef.current[0];
+      if (nextId) {
+        runQueuedByIdRef.current(nextId);
+      }
+    }, 2000);
+  }, [clearAdvanceTimer]);
+
+  /**
+   * Single idempotent completion/failure/stop transition for the currently running job.
+   * Prevents race conditions between /aiq_progress, /poll_job, and queue advancement.
+   */
+  const finalizeActiveJob = useCallback(
+    (
+      outcome: 'completed' | 'stopped' | 'error',
+      finalMessage: string,
+      finalVideoUrl: string | null,
+      finalVideoPath: string | null,
+      overrideDurationMs?: number
+    ) => {
+      if (activeJobFinalizedRef.current) return;
+      activeJobFinalizedRef.current = true;
+
+      const jobId = runningJobIdRef.current;
+      const computedDuration =
+        overrideDurationMs && overrideDurationMs > 0
+          ? overrideDurationMs
+          : runStartedAtRef.current
+            ? Date.now() - runStartedAtRef.current
+            : undefined;
+
+      // Release active server tracking immediately
+      runningJobIdRef.current = null;
+      runStartedAtRef.current = null;
+      setAutoPoll(false);
+
+      if (jobId) {
+        updateJob(jobId, {
+          status: outcome,
+          statusMessage: finalMessage,
+          ...(finalVideoUrl ? { videoUrl: finalVideoUrl, videoPath: finalVideoPath } : {}),
+          ...(computedDuration ? { durationMs: computedDuration } : {}),
+        });
+      }
+
+      // Only overwrite viewer if the user is viewing this job (or nothing else)
+      const isViewingThisJob = !selectedJobIdRef.current || selectedJobIdRef.current === jobId;
+      if (isViewingThisJob) {
+        setStatus(outcome);
+        setStatusMessage(finalMessage);
+        if (finalVideoUrl) {
+          setVideoUrl(finalVideoUrl);
+          setVideoPath(finalVideoPath);
+        }
+        if (computedDuration) {
+          setElapsedMs(computedDuration);
+        }
+      }
+
+      if (outcome === 'completed') {
+        appendLog(
+          'poll',
+          finalVideoPath
+            ? `Completed: ${basename(finalVideoPath)}`
+            : finalMessage || 'Generation completed.'
+        );
+        scheduleNextQueuedJob();
+      } else if (outcome === 'stopped') {
+        clearAdvanceTimer();
+        setAutoRunQueue(false);
+        appendLog('stop', finalMessage || 'Generation stopped.');
+        appendLog('queue', 'Queue paused because generation was stopped.');
+      } else {
+        clearAdvanceTimer();
+        setAutoRunQueue(false);
+        appendLog('error', finalMessage || 'Generation failed.');
+        appendLog('queue', 'Queue paused after error. Resume when ready.');
+      }
+    },
+    [updateJob, appendLog, scheduleNextQueuedJob, clearAdvanceTimer]
+  );
+
+  const runConnectionCheck = useCallback(
+    async (targetUrl?: string) => {
+      const url = normalizeBaseUrl(targetUrl ?? baseUrlRef.current);
+      setConnection((prev) => ({
+        ...prev,
+        baseUrl: url,
+        status: 'checking',
+        errorMessage: null,
+      }));
+      try {
+        const info = await checkConnection(url);
+        setConnection({
+          baseUrl: url,
+          status: 'connected',
+          latencyMs: info.latencyMs,
+          endpointCount: info.endpointCount,
+          lastCheckedAt: new Date().toISOString(),
+          errorMessage: null,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to reach Gradio endpoint.';
+        setConnection({
+          baseUrl: url,
+          status: 'error',
+          latencyMs: null,
+          endpointCount: null,
+          lastCheckedAt: new Date().toISOString(),
+          errorMessage: message,
+        });
+        appendLog('error', `Connection check failed: ${message}`);
+      }
+    },
+    [appendLog]
+  );
+
+  /**
+   * Resolves the exact completed MP4 URL & full status message from Gradio
+   * once /aiq_progress (or poll_job) signals a job finished.
+   */
+  const resolveCompletedArtifacts = useCallback(
+    async (baseUrl: string, liveProgress: AiProgressPayload | null) => {
+      const expectedName = liveProgress?.video || '';
+      const [pollSettled, latestSettled] = await Promise.allSettled([
+        pollJob(baseUrl, sessionHash, pollStateRef.current),
+        loadLatestVideo(baseUrl, sessionHash),
+      ]);
+
+      let bestUrl: string | null = null;
+      let bestPath: string | null = null;
+      let fullStatus = liveProgress?.message || '';
+
+      if (pollSettled.status === 'fulfilled') {
+        const pr = pollSettled.value;
+        if (pr.nextState !== null && pr.nextState !== undefined) {
+          pollStateRef.current = pr.nextState;
+        }
+        if (pr.status && pr.status.trim()) {
+          fullStatus = pr.status;
+        }
+        if (pr.video) {
+          const url = resolveMediaUrl(baseUrl, pr.video);
+          if (url && (!expectedName || basename(pr.video.path) === expectedName)) {
+            bestUrl = url;
+            bestPath = pr.video.path;
+          }
+        }
+      }
+
+      if (!bestUrl && latestSettled.status === 'fulfilled') {
+        const lr = latestSettled.value;
+        if (!fullStatus && lr.status) {
+          fullStatus = lr.status;
+        }
+        if (lr.video) {
+          const url = resolveMediaUrl(baseUrl, lr.video);
+          if (url && (!expectedName || basename(lr.video.path) === expectedName)) {
+            bestUrl = url;
+            bestPath = lr.video.path;
+          }
+        }
+      }
+
+      // Final guaranteed fallback to run_h3.py's direct /aiq_video route
+      if (!bestUrl && expectedName) {
+        bestUrl = getDirectVideoUrl(baseUrl, liveProgress?.finished || Date.now());
+        bestPath = expectedName;
+      }
+
+      return { bestUrl, bestPath, fullStatus };
+    },
+    [sessionHash]
+  );
+
+  const runPoll = useCallback(async () => {
+    if (pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    setIsPolling(true);
+
+    const baseUrl = baseUrlRef.current;
+
+    try {
+      // Primary ground truth: lightweight stateless /aiq_progress JSON route
+      const liveProgress = await fetchAiProgress(baseUrl);
+
+      if (liveProgress) {
+        setProgress(liveProgress);
+
+        // CASE A: Backend is actively running a generation right now
+        if (liveProgress.active) {
+          jobBaselineRef.current.sawActive = true;
+          jobBaselineRef.current.inactivePolls = 0;
+
+          if (liveProgress.started > 0) {
+            runStartedAtRef.current = liveProgress.started * 1000;
+          }
+
+          const elapsedSec = Math.max(0, Math.round(liveProgress.elapsed || 0));
+          const liveMsg = `⏳ ${liveProgress.text || 'Working...'} · ${formatElapsed(elapsedSec * 1000)}`;
+
+          if (runningJobIdRef.current) {
+            updateJob(runningJobIdRef.current, { status: 'running', statusMessage: liveMsg });
+          }
+
+          if (!selectedJobIdRef.current || selectedJobIdRef.current === runningJobIdRef.current) {
+            setStatus('running');
+            setStatusMessage(liveMsg);
+            if (liveProgress.elapsed > 0) {
+              setElapsedMs(liveProgress.elapsed * 1000);
+            }
+          }
+          return;
+        }
+
+        // CASE B: Backend reports NOT active — check whether our tracked job has finished
+        if (runningJobIdRef.current && !activeJobFinalizedRef.current) {
+          const base = jobBaselineRef.current;
+          const finishedChanged =
+            liveProgress.finished > 0 && liveProgress.finished !== base.finished;
+          const startedChanged =
+            liveProgress.started > 0 && liveProgress.started !== base.started;
+          const videoChanged =
+            Boolean(liveProgress.video) && liveProgress.video !== base.video;
+
+          if (
+            finishedChanged ||
+            videoChanged ||
+            (base.sawActive && startedChanged) ||
+            (base.sawActive && !liveProgress.active) ||
+            base.inactivePolls >= 3
+          ) {
+            const { bestUrl, bestPath, fullStatus } = await resolveCompletedArtifacts(
+              baseUrl,
+              liveProgress
+            );
+
+            const inferred =
+              inferStatusFromMessage(fullStatus) ||
+              inferStatusFromMessage(liveProgress.message || '');
+
+            let outcome: 'completed' | 'stopped' | 'error';
+            if (inferred === 'error') {
+              outcome = 'error';
+            } else if (inferred === 'stopped') {
+              outcome = 'stopped';
+            } else if (bestUrl || inferred === 'completed') {
+              outcome = 'completed';
+            } else {
+              outcome = 'error';
+            }
+
+            finalizeActiveJob(
+              outcome,
+              fullStatus ||
+                liveProgress.message ||
+                (outcome === 'completed' ? 'Generation completed.' : 'Job ended without output.'),
+              bestUrl,
+              bestPath,
+              liveProgress.elapsed > 0 ? liveProgress.elapsed * 1000 : undefined
+            );
+            return;
+          }
+
+          // Thread might still be flipping PROGRESS.active to true right after start_generation
+          base.inactivePolls += 1;
+          return;
+        }
+
+        // Manual "Poll now" when idle: pull latest video & status via Gradio
+        const { bestUrl, bestPath, fullStatus } = await resolveCompletedArtifacts(
+          baseUrl,
+          liveProgress
+        );
+        if (bestUrl) {
+          setVideoUrl(bestUrl);
+          setVideoPath(bestPath);
+          setStatus('completed');
+        }
+        if (fullStatus) {
+          setStatusMessage(fullStatus);
+          appendLog('poll', fullStatus);
+        }
+        return;
+      }
+
+      // FALLBACK: /aiq_progress unreachable — try Gradio /poll_job directly
+      const result = await pollJob(baseUrl, sessionHash, pollStateRef.current);
+      if (result.nextState !== null && result.nextState !== undefined) {
+        pollStateRef.current = result.nextState;
+      }
+
+      const incomingPath = result.video?.path || null;
+      const isBaselineVideo =
+        Boolean(incomingPath) &&
+        basename(incomingPath) === jobBaselineRef.current.video;
+
+      if (result.videoChanged && result.video && !isBaselineVideo && runningJobIdRef.current) {
+        const resolved = resolveMediaUrl(baseUrl, result.video);
+        finalizeActiveJob(
+          'completed',
+          result.status || 'Generation completed.',
+          resolved,
+          result.video.path
+        );
+        return;
+      }
+
+      if (result.statusChanged && result.status !== null) {
+        const inferred = inferStatusFromMessage(result.status);
+        if (runningJobIdRef.current && (inferred === 'stopped' || inferred === 'error')) {
+          finalizeActiveJob(inferred, result.status, null, null);
+          return;
+        }
+        if (runningJobIdRef.current && inferred === 'completed' && !isBaselineVideo) {
+          const resolved = result.video ? resolveMediaUrl(baseUrl, result.video) : null;
+          finalizeActiveJob('completed', result.status, resolved, result.video?.path || null);
+          return;
+        }
+        if (!selectedJobIdRef.current || selectedJobIdRef.current === runningJobIdRef.current) {
+          setStatusMessage(result.status);
+        }
+        appendLog('poll', result.status);
+      }
+    } catch (err) {
+      // Transient network errors during a long run must NOT stall or fail the job
+      const msg = err instanceof Error ? err.message : 'Poll failed.';
+      appendLog('error', `Poll retry: ${msg}`);
+    } finally {
+      pollInFlightRef.current = false;
+      setIsPolling(false);
+    }
+  }, [sessionHash, updateJob, appendLog, resolveCompletedArtifacts, finalizeActiveJob]);
+
+  useEffect(() => {
+    runPollRef.current = runPoll;
+  }, [runPoll]);
+
+  // Load saved Character Library profiles from IndexedDB on mount
+  useEffect(() => {
+    loadCharactersFromDb().then((loaded) => {
+      setCharacters(loaded);
+    });
+  }, []);
+
+  // Check endpoint connectivity, reconcile stale local jobs, and sync server state on mount
+  useEffect(() => {
+    runConnectionCheck(connection.baseUrl);
+    fetchAiProgress(connection.baseUrl).then(async (live) => {
+      if (!live) return;
+      setProgress(live);
+
+      if (live.active) {
+        // Reconnect to the live job running on the backend
+        const existingActive = jobsRef.current.find(
+          (j) => j.status === 'running' || j.status === 'uploading' || j.status === 'submitting'
+        );
+        if (existingActive) {
+          runningJobIdRef.current = existingActive.id;
+          setSelectedJobId(existingActive.id);
+        }
+        activeJobFinalizedRef.current = false;
+        jobBaselineRef.current = {
+          finished: 0,
+          started: live.started,
+          video: null,
+          sawActive: true,
+          inactivePolls: 0,
+        };
+        if (live.started > 0) {
+          runStartedAtRef.current = live.started * 1000;
+        }
+        setStatus('running');
+        setAutoPoll(true);
+        appendLog('poll', `Reconnected to active server job: ${live.text || 'Working...'}`);
+      } else {
+        // Mark any stale local "running/uploading/submitting" records cleanly after reload
+        const staleIds = jobsRef.current
+          .filter(
+            (j) => j.status === 'running' || j.status === 'uploading' || j.status === 'submitting'
+          )
+          .map((j) => j.id);
+        if (staleIds.length > 0) {
+          const { bestUrl, bestPath, fullStatus } = live.video
+            ? await resolveCompletedArtifacts(connection.baseUrl, live)
+            : { bestUrl: null, bestPath: null, fullStatus: live.message || '' };
+          setJobs((prev) =>
+            prev.map((j) => {
+              if (!staleIds.includes(j.id)) return j;
+              if (j.id === staleIds[0] && bestUrl) {
+                return {
+                  ...j,
+                  status: 'completed',
+                  statusMessage: fullStatus || 'Completed while disconnected.',
+                  videoUrl: bestUrl,
+                  videoPath: bestPath,
+                };
+              }
+              return {
+                ...j,
+                status: 'stopped',
+                statusMessage: 'Session reloaded before completion status was recorded.',
+              };
+            })
+          );
+          if (bestUrl) {
+            setVideoUrl(bestUrl);
+            setVideoPath(bestPath);
+            setStatus('completed');
+            setStatusMessage(fullStatus || `Latest output: ${live.video}`);
+          }
+        } else if (live.video) {
+          const { bestUrl, bestPath, fullStatus } = await resolveCompletedArtifacts(
+            connection.baseUrl,
+            live
+          );
+          if (bestUrl) {
+            setVideoUrl(bestUrl);
+            setVideoPath(bestPath);
+            setStatus('completed');
+            setStatusMessage(fullStatus || `Latest output available: ${live.video}`);
+          }
+        }
+      }
+    });
+  }, []);
+
+  // Stable 2-second auto-polling loop (never resets on callback re-creation)
+  useEffect(() => {
+    if (!autoPoll) return;
+    const id = window.setInterval(() => {
+      runPollRef.current();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [autoPoll]);
+
+  // Live elapsed timer when a job is active
+  useEffect(() => {
+    if (status !== 'running' && status !== 'submitting' && status !== 'uploading') return;
+    const tick = () => {
+      if (runStartedAtRef.current) {
+        setElapsedMs(Date.now() - runStartedAtRef.current);
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [status]);
+
+  const dispatchGeneration = useCallback(
+    async (jobId: string, jobParams: GenerationParams, jobMedia: GenerationMedia) => {
+      if (dispatchingRef.current) return;
+      dispatchingRef.current = true;
+      clearAdvanceTimer();
+
+      const baseUrl = baseUrlRef.current;
+
+      // Capture backend's exact baseline BEFORE calling start_generation
+      const preProgress = await fetchAiProgress(baseUrl);
+      if (preProgress?.active) {
+        // Wait briefly for the previous job to finish releasing the GPU lock
+        for (let attempt = 0; attempt < 10; attempt++) {
+          setStatusMessage('Waiting for previous generation to release GPU...');
+          await sleep(1500);
+          const check = await fetchAiProgress(baseUrl);
+          if (!check || !check.active) break;
+        }
+      }
+
+      const settledBaseline = await fetchAiProgress(baseUrl);
+      jobBaselineRef.current = {
+        finished: settledBaseline?.finished ?? preProgress?.finished ?? 0,
+        started: settledBaseline?.started ?? preProgress?.started ?? 0,
+        video: settledBaseline?.video ?? preProgress?.video ?? null,
+        sawActive: false,
+        inactivePolls: 0,
+      };
+      activeJobFinalizedRef.current = false;
+      runningJobIdRef.current = jobId;
+      setSelectedJobId(jobId);
+
+      setVideoUrl(null);
+      setVideoPath(null);
+      setElapsedMs(0);
+      setProgress(null);
+      runStartedAtRef.current = Date.now();
+      lastLoggedMessageRef.current = '';
+
+      setStatus('uploading');
+      setSubmitLabel('Uploading...');
+      setStatusMessage('Preparing submission...');
+      updateJob(jobId, { status: 'uploading', statusMessage: 'Preparing submission...' });
+      appendLog(
+        'submit',
+        `Starting ${jobParams.resolution} · ${jobParams.duration} · ${jobParams.sampler}`
+      );
+
+      try {
+        const result = await startGeneration(
+          baseUrl,
+          sessionHash,
+          jobParams,
+          jobMedia,
+          (msg) => {
+            setStatusMessage(msg);
+            setSubmitLabel(msg.startsWith('Uploading') ? 'Uploading...' : 'Submitting...');
+            appendLog('upload', msg);
+          }
+        );
+
+        // Once uploaded & handed to backend, release in-memory File references
+        mediaByJobIdRef.current.delete(jobId);
+
+        if (result.video) {
+          const resolved = resolveMediaUrl(baseUrl, result.video);
+          finalizeActiveJob(
+            'completed',
+            result.status || 'Generation completed.',
+            resolved,
+            result.video.path
+          );
+          return;
+        }
+
+        const lowered = (result.status || '').toLowerCase();
+        if (lowered.includes('already being generated')) {
+          // Server still busy — keep polling and wait cleanly rather than failing
+          setStatus('running');
+          setStatusMessage(result.status);
+          updateJob(jobId, { status: 'running', statusMessage: result.status });
+          appendLog('submit', result.status);
+          setAutoPoll(true);
+          return;
+        }
+
+        const inferred = inferStatusFromMessage(result.status);
+        if (inferred === 'error' || inferred === 'stopped') {
+          finalizeActiveJob(inferred, result.status || 'Submission failed.', null, null);
+          return;
+        }
+
+        setStatus('running');
+        setStatusMessage(result.status || 'Job started. Monitoring progress...');
+        updateJob(jobId, {
+          status: 'running',
+          statusMessage: result.status || 'Job started on server.',
+        });
+        appendLog('submit', result.status || 'Job accepted by server.');
+        setAutoPoll(true);
+        window.setTimeout(() => {
+          runPollRef.current();
+        }, 1200);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to start generation.';
+        finalizeActiveJob('error', message, null, null);
+      } finally {
+        dispatchingRef.current = false;
+      }
+    },
+    [sessionHash, clearAdvanceTimer, updateJob, appendLog, finalizeActiveJob]
+  );
+
+  const handleRunQueuedJob = useCallback(
+    (jobId: string) => {
+      if (dispatchingRef.current || runningJobIdRef.current) {
+        return;
+      }
+      const target = jobsRef.current.find((j) => j.id === jobId);
+      if (!target) return;
+
+      const needsMedia =
+        target.hasStartFrame ||
+        target.hasEndFrame ||
+        target.referenceCount > 0 ||
+        target.voiceCount > 0 ||
+        Boolean(target.hasCustomLoraFile);
+      const savedMedia = mediaByJobIdRef.current.get(jobId);
+
+      if (needsMedia && !savedMedia) {
+        const errMsg =
+          'Attached files were cleared by a page reload. Remix this job to re-attach them.';
+        setAutoRunQueue(false);
+        updateJob(jobId, { status: 'error', statusMessage: errMsg });
+        setQueuedJobIds((prev) => prev.filter((id) => id !== jobId));
+        appendLog('error', errMsg);
+        return;
+      }
+
+      setQueuedJobIds((prev) => prev.filter((id) => id !== jobId));
+      appendLog('queue', `Starting queued job: ${target.params.scene.slice(0, 60)}`);
+      dispatchGeneration(jobId, target.params, savedMedia ?? createEmptyMedia());
+    },
+    [dispatchGeneration, updateJob, appendLog]
+  );
+
+  useEffect(() => {
+    runQueuedByIdRef.current = handleRunQueuedJob;
+  }, [handleRunQueuedJob]);
+
+  const handleParamsChange = useCallback((patch: Partial<GenerationParams>) => {
+    setParams((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleMediaChange = useCallback((patch: Partial<GenerationMedia>) => {
+    setMedia((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleApplyExample = useCallback((example: ExamplePrompt) => {
+    setParams((prev) => ({
+      ...prev,
+      scene: example.scene,
+      spokenLine: example.spokenLine,
+      language: example.language,
+      soundEffects: example.soundEffects,
+      backgroundMusic: example.backgroundMusic,
+    }));
+  }, []);
+
+  const handleReset = useCallback(() => {
+    setParams(DEFAULT_PARAMS);
+    setMedia(createEmptyMedia());
+  }, []);
+
+  const buildJobRecord = useCallback(
+    (jobId: string, initialStatus: JobStatus, initialMessage: string): JobRecord => {
+      const now = new Date().toISOString();
+      return {
+        id: jobId,
+        createdAt: now,
+        updatedAt: now,
+        status: initialStatus,
+        statusMessage: initialMessage,
+        endpointUrl: connection.baseUrl,
+        videoUrl: null,
+        videoPath: null,
+        params: { ...params },
+        hasStartFrame: Boolean(media.startFrame),
+        hasEndFrame: Boolean(media.endFrame),
+        referenceCount: media.references.filter(Boolean).length,
+        voiceCount: media.voices.filter(Boolean).length,
+        hasCustomLoraFile: Boolean(media.customLoraFile),
+      };
+    },
+    [connection.baseUrl, params, media]
+  );
+
+  const enqueueCurrent = useCallback(() => {
+    if (!params.scene.trim() && !media.startFrame && media.references.every((r) => !r)) return;
+    const jobId = makeId('job');
+    const snapshot = cloneMediaSnapshot(media);
+    const hasAnyMedia =
+      snapshot.startFrame ||
+      snapshot.endFrame ||
+      snapshot.customLoraFile ||
+      snapshot.references.some(Boolean) ||
+      snapshot.voices.some(Boolean);
+    if (hasAnyMedia) {
+      mediaByJobIdRef.current.set(jobId, snapshot);
+    }
+
+    const queuedRecord = buildJobRecord(jobId, 'queued', 'Waiting in queue...');
+    setJobs((prev) => [queuedRecord, ...prev]);
+    setQueuedJobIds((prev) => {
+      const next = [...prev, jobId];
+      showQueueNotice(`Added to queue (#${next.length})`);
+      return next;
+    });
+    appendLog('queue', `Queued: ${(params.scene || 'Visual generation').slice(0, 72)}`);
+  }, [params, media, buildJobRecord, showQueueNotice, appendLog]);
+
+  const handleSubmit = useCallback(() => {
+    if (!params.scene.trim() && !media.startFrame && media.references.every((r) => !r)) return;
+    if (runningJobIdRef.current || dispatchingRef.current) {
+      enqueueCurrent();
+      return;
+    }
+
+    const jobId = makeId('job');
+    const newJob = buildJobRecord(jobId, 'uploading', 'Preparing submission...');
+    setJobs((prev) => [newJob, ...prev]);
+    dispatchGeneration(jobId, { ...params }, cloneMediaSnapshot(media));
+  }, [params, media, enqueueCurrent, buildJobRecord, dispatchGeneration]);
+
+  const handleSaveCharacter = useCallback(async (profile: CharacterProfile) => {
+    await saveCharacterToDb(profile);
+    setCharacters((prev) => {
+      const exists = prev.some((c) => c.id === profile.id);
+      const next = exists
+        ? prev.map((c) => (c.id === profile.id ? profile : c))
+        : [profile, ...prev];
+      return next.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    });
+  }, []);
+
+  const handleImportCharacters = useCallback(async (profiles: CharacterProfile[]) => {
+    if (profiles.length === 0) return;
+    await Promise.all(profiles.map((p) => saveCharacterToDb(p)));
+    setCharacters((prev) => {
+      const byId = new Map(prev.map((c) => [c.id, c]));
+      for (const p of profiles) {
+        byId.set(p.id, p);
+      }
+      return Array.from(byId.values()).sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    });
+  }, []);
+
+  const handleDeleteCharacter = useCallback(async (id: string) => {
+    await deleteCharacterFromDb(id);
+    setCharacters((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  const handleApplyCharacter = useCallback(
+    (character: CharacterProfile): { ok: boolean; message: string } => {
+      const currentRefs = media.references.filter((r): r is LocalMediaFile => r !== null);
+      const currentVoices = media.voices.filter((v): v is LocalMediaFile => v !== null);
+      const existingLabels = params.referenceLabels
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s, idx) => idx < currentRefs.length || Boolean(s));
+
+      const charLabel = (character.description || character.name).trim();
+
+      if (character.image && character.audio) {
+        if (currentVoices.length >= 3) {
+          return { ok: false, message: 'All 3 voice slots are full. Clear a voice slot first.' };
+        }
+        if (currentRefs.length >= 9) {
+          return { ok: false, message: 'All 9 reference image slots are full.' };
+        }
+
+        // Insert at currentVoices.length so Voice N pairs 1:1 with Reference N in run_h3.py
+        const insertIdx = currentVoices.length;
+        const nextRefs = [...currentRefs];
+        nextRefs.splice(insertIdx, 0, cloneLocalMedia(character.image)!);
+        const paddedRefs: Array<LocalMediaFile | null> = Array.from(
+          { length: 9 },
+          (_, i) => nextRefs[i] ?? null
+        );
+
+        const nextVoices = [...currentVoices];
+        nextVoices.splice(insertIdx, 0, cloneLocalMedia(character.audio)!);
+        const paddedVoices: Array<LocalMediaFile | null> = Array.from(
+          { length: 3 },
+          (_, i) => nextVoices[i] ?? null
+        );
+
+        const nextLabels = [...existingLabels];
+        while (nextLabels.length < currentRefs.length) {
+          nextLabels.push('');
+        }
+        nextLabels.splice(insertIdx, 0, charLabel);
+        const finalLabels = nextLabels.filter((l, i) => Boolean(l) || i < nextRefs.length).join(', ');
+
+        setMedia((prev) => ({
+          ...prev,
+          references: paddedRefs,
+          voices: paddedVoices,
+        }));
+        setParams((prev) => ({
+          ...prev,
+          referenceLabels: finalLabels.replace(/,\s*$/, ''),
+        }));
+        return {
+          ok: true,
+          message: `Added ${character.name} to Ref ${insertIdx + 1} + Voice ${insertIdx + 1}.`,
+        };
+      }
+
+      if (character.image) {
+        if (currentRefs.length >= 9) {
+          return { ok: false, message: 'All 9 reference image slots are full.' };
+        }
+        const insertIdx = currentRefs.length;
+        const nextRefs = [...currentRefs, cloneLocalMedia(character.image)!];
+        const paddedRefs: Array<LocalMediaFile | null> = Array.from(
+          { length: 9 },
+          (_, i) => nextRefs[i] ?? null
+        );
+        const nextLabels = [...existingLabels];
+        while (nextLabels.length < insertIdx) {
+          nextLabels.push('');
+        }
+        nextLabels[insertIdx] = charLabel;
+
+        setMedia((prev) => ({ ...prev, references: paddedRefs }));
+        setParams((prev) => ({
+          ...prev,
+          referenceLabels: nextLabels.filter(Boolean).join(', '),
+        }));
+        return {
+          ok: true,
+          message: `Added ${character.name} to Ref ${insertIdx + 1}.`,
+        };
+      }
+
+      if (character.audio) {
+        if (currentVoices.length >= 3) {
+          return { ok: false, message: 'All 3 voice slots are full.' };
+        }
+        if (currentVoices.length >= currentRefs.length) {
+          return {
+            ok: false,
+            message: `${character.name} only has audio—add a reference image first so Voice ${currentVoices.length + 1} has a face to match.`,
+          };
+        }
+        const insertIdx = currentVoices.length;
+        const nextVoices = [...currentVoices, cloneLocalMedia(character.audio)!];
+        const paddedVoices: Array<LocalMediaFile | null> = Array.from(
+          { length: 3 },
+          (_, i) => nextVoices[i] ?? null
+        );
+        setMedia((prev) => ({ ...prev, voices: paddedVoices }));
+        return {
+          ok: true,
+          message: `Added ${character.name}'s voice to Voice ${insertIdx + 1}.`,
+        };
+      }
+
+      return { ok: false, message: 'Character has no image or audio attached.' };
+    },
+    [media.references, media.voices, params.referenceLabels]
+  );
+
+  const handleSnapshotStartFrame = useCallback(
+    (capturedMedia: LocalMediaFile, info: string) => {
+      setMedia((prev) => ({
+        ...prev,
+        startFrame: capturedMedia,
+      }));
+      setStartFrameToken((n) => n + 1);
+      appendLog('system', info);
+      if (activeTab === 'monitor') {
+        setActiveTab('compose');
+      }
+    },
+    [activeTab, appendLog]
+  );
+
+  const handleMoveQueueItem = useCallback((jobId: string, direction: 'up' | 'down') => {
+    setQueuedJobIds((prev) => {
+      const idx = prev.indexOf(jobId);
+      if (idx === -1) return prev;
+      const swapWith = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapWith < 0 || swapWith >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[idx], copy[swapWith]] = [copy[swapWith], copy[idx]];
+      return copy;
+    });
+  }, []);
+
+  const handleRemoveQueueItem = useCallback(
+    (jobId: string) => {
+      mediaByJobIdRef.current.delete(jobId);
+      setQueuedJobIds((prev) => prev.filter((id) => id !== jobId));
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      appendLog('queue', 'Removed item from queue.');
+    },
+    [appendLog]
+  );
+
+  const handleClearQueue = useCallback(() => {
+    clearAdvanceTimer();
+    setQueuedJobIds((prev) => {
+      for (const id of prev) {
+        mediaByJobIdRef.current.delete(id);
+      }
+      setJobs((jobsPrev) => jobsPrev.filter((j) => !prev.includes(j.id)));
+      return [];
+    });
+    appendLog('queue', 'Cleared all queued jobs.');
+  }, [clearAdvanceTimer, appendLog]);
+
+  const handleStop = useCallback(async () => {
+    clearAdvanceTimer();
+    setAutoRunQueue(false);
+    try {
+      const res = await stopGeneration(baseUrlRef.current, sessionHash);
+      setStatusMessage(res.status || 'Stop requested.');
+      appendLog('stop', res.status || 'Stop requested.');
+      const inferred = inferStatusFromMessage(res.status);
+      if (inferred === 'stopped') {
+        finalizeActiveJob('stopped', res.status, null, null);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send stop command.';
+      appendLog('error', msg);
+      setStatusMessage(msg);
+    }
+  }, [clearAdvanceTimer, sessionHash, appendLog, finalizeActiveJob]);
+
+  const handleLoadLatest = useCallback(async () => {
+    const baseUrl = baseUrlRef.current;
+    try {
+      const liveProgress = await fetchAiProgress(baseUrl);
+      if (liveProgress) setProgress(liveProgress);
+
+      const { bestUrl, bestPath, fullStatus } = await resolveCompletedArtifacts(
+        baseUrl,
+        liveProgress
+      );
+
+      setStatusMessage(fullStatus || 'Checked server outputs.');
+      appendLog('latest', fullStatus || 'Checked latest output.');
+
+      if (bestUrl) {
+        setVideoUrl(bestUrl);
+        setVideoPath(bestPath);
+        setStatus('completed');
+
+        const targetId = selectedJobIdRef.current || runningJobIdRef.current;
+        if (targetId) {
+          updateJob(targetId, {
+            videoUrl: bestUrl,
+            videoPath: bestPath,
+            status: 'completed',
+            statusMessage: fullStatus || 'Loaded latest video from server.',
+          });
+        } else {
+          const recoveredId = makeId('job');
+          const now = new Date().toISOString();
+          const recovered: JobRecord = {
+            id: recoveredId,
+            createdAt: now,
+            updatedAt: now,
+            status: 'completed',
+            statusMessage: fullStatus || 'Loaded latest video from server.',
+            endpointUrl: baseUrl,
+            videoUrl: bestUrl,
+            videoPath: bestPath,
+            params: {
+              ...params,
+              scene:
+                params.scene ||
+                basename(bestPath) ||
+                liveProgress?.video ||
+                'Recovered server video',
+            },
+            hasStartFrame: false,
+            hasEndFrame: false,
+            referenceCount: 0,
+            voiceCount: 0,
+          };
+          setSelectedJobId(recoveredId);
+          setJobs((prev) => [recovered, ...prev]);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load latest video.';
+      setStatusMessage(msg);
+      appendLog('error', msg);
+    }
+  }, [params, resolveCompletedArtifacts, appendLog, updateJob]);
+
+  const handleSelectJob = useCallback((job: JobRecord) => {
+    setSelectedJobId(job.id);
+    setStatus(job.status);
+    setStatusMessage(job.statusMessage);
+    setVideoUrl(job.videoUrl);
+    setVideoPath(job.videoPath);
+    setElapsedMs(job.durationMs ?? 0);
+  }, []);
+
+  const handleWatchJob = useCallback(
+    (job: JobRecord) => {
+      handleSelectJob(job);
+      setActiveTab('monitor');
+    },
+    [handleSelectJob]
+  );
+
+  const handleRemixJob = useCallback((job: JobRecord) => {
+    setParams({ ...job.params });
+    setActiveTab('compose');
+  }, []);
+
+  const handleDeleteJob = useCallback((id: string) => {
+    mediaByJobIdRef.current.delete(id);
+    setQueuedJobIds((prev) => prev.filter((qid) => qid !== id));
+    setJobs((prev) => prev.filter((j) => j.id !== id));
+    if (selectedJobIdRef.current === id) {
+      setSelectedJobId(null);
+    }
+    if (runningJobIdRef.current === id) {
+      runningJobIdRef.current = null;
+      activeJobFinalizedRef.current = true;
+    }
+  }, []);
+
+  const handleSaveEndpoint = useCallback(
+    (url: string) => {
+      pollStateRef.current = 0;
+      setProgress(null);
+      runConnectionCheck(url);
+    },
+    [runConnectionCheck]
+  );
+
+  const handleToggleAutoRunQueue = useCallback(() => {
+    setAutoRunQueue((prev) => {
+      const next = !prev;
+      if (next && !runningJobIdRef.current && !dispatchingRef.current && queuedJobIdsRef.current.length > 0) {
+        // Let the user trigger manually or start when resuming if previous job already completed
+        if (status === 'completed') {
+          window.setTimeout(() => {
+            if (autoRunQueueRef.current && !runningJobIdRef.current && !dispatchingRef.current) {
+              const nextId = queuedJobIdsRef.current[0];
+              if (nextId) runQueuedByIdRef.current(nextId);
+            }
+          }, 300);
+        }
+      } else if (!next) {
+        clearAdvanceTimer();
+      }
+      return next;
+    });
+  }, [status, clearAdvanceTimer]);
+
+  const hasInMemoryMedia = useCallback((jobId: string) => {
+    return mediaByJobIdRef.current.has(jobId);
+  }, []);
+
+  const queuedJobs = useMemo(() => {
+    const byId = new Map(jobs.map((j) => [j.id, j]));
+    return queuedJobIds
+      .map((id) => byId.get(id))
+      .filter((j): j is JobRecord => Boolean(j && j.status === 'queued'));
+  }, [jobs, queuedJobIds]);
+
+  const recentJobs = useMemo(() => jobs.filter((j) => j.status !== 'queued'), [jobs]);
+
+  const activeJob = jobs.find((j) => j.id === selectedJobId) ?? null;
+  const serverActive = Boolean(runningJobIdRef.current) || dispatchingRef.current;
+  const isBusy = serverActive && (status === 'uploading' || status === 'submitting');
+  const isRunning = serverActive && !isBusy;
+
+  return (
+    <div className="min-h-screen bg-[#0B0D10] text-[#F1F3F7] flex flex-col">
+      <TopBar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        connection={connection}
+        isRunning={serverActive}
+        queueCount={queuedJobs.length}
+        charactersCount={characters.length}
+        libraryCount={jobs.length}
+        onOpenEndpointModal={() => setEndpointModalOpen(true)}
+      />
+
+      <main className="flex-1">
+        {activeTab === 'compose' && (
+          <div className="mx-auto grid max-w-[1440px] grid-cols-1 lg:grid-cols-12 items-start">
+            <div className="lg:col-span-7">
+              <ComposerPanel
+                params={params}
+                media={media}
+                connection={connection}
+                sessionHash={sessionHash}
+                isBusy={isBusy}
+                isRunning={isRunning}
+                submitLabel={submitLabel}
+                queueCount={queuedJobs.length}
+                queueNotice={queueNotice}
+                characters={characters}
+                startFrameToken={startFrameToken}
+                latestVideoUrl={videoUrl}
+                onParamsChange={handleParamsChange}
+                onMediaChange={handleMediaChange}
+                onApplyExample={handleApplyExample}
+                onApplyCharacter={handleApplyCharacter}
+                onOpenCharacters={() => setActiveTab('characters')}
+                onReset={handleReset}
+                onSubmit={handleSubmit}
+                onEnqueue={enqueueCurrent}
+                onStop={handleStop}
+              />
+            </div>
+
+            <div className="lg:col-span-5">
+              <MonitorPanel
+                mode="sidebar"
+                status={status}
+                statusMessage={statusMessage}
+                progress={progress}
+                videoUrl={videoUrl}
+                videoPath={videoPath}
+                activeJob={activeJob}
+                elapsedMs={elapsedMs}
+                autoPoll={autoPoll}
+                isPolling={isPolling}
+                logs={logs}
+                queuedJobs={queuedJobs}
+                autoRunQueue={autoRunQueue}
+                hasInMemoryMedia={hasInMemoryMedia}
+                recentJobs={recentJobs}
+                onToggleAutoPoll={() => setAutoPoll((v) => !v)}
+                onPollNow={runPoll}
+                onStop={handleStop}
+                onLoadLatest={handleLoadLatest}
+                onSelectJob={handleSelectJob}
+                onRemixJob={handleRemixJob}
+                onClearLogs={() => setLogs([])}
+                onToggleAutoRunQueue={handleToggleAutoRunQueue}
+                onMoveQueueItem={handleMoveQueueItem}
+                onRemoveQueueItem={handleRemoveQueueItem}
+                onRunQueuedNow={handleRunQueuedJob}
+                onClearQueue={handleClearQueue}
+                onSnapshotStartFrame={handleSnapshotStartFrame}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'monitor' && (
+          <MonitorPanel
+            mode="full"
+            status={status}
+            statusMessage={statusMessage}
+            progress={progress}
+            videoUrl={videoUrl}
+            videoPath={videoPath}
+            activeJob={activeJob}
+            elapsedMs={elapsedMs}
+            autoPoll={autoPoll}
+            isPolling={isPolling}
+            logs={logs}
+            queuedJobs={queuedJobs}
+            autoRunQueue={autoRunQueue}
+            hasInMemoryMedia={hasInMemoryMedia}
+            recentJobs={recentJobs}
+            onToggleAutoPoll={() => setAutoPoll((v) => !v)}
+            onPollNow={runPoll}
+            onStop={handleStop}
+            onLoadLatest={handleLoadLatest}
+            onSelectJob={handleSelectJob}
+            onRemixJob={handleRemixJob}
+            onClearLogs={() => setLogs([])}
+            onToggleAutoRunQueue={handleToggleAutoRunQueue}
+            onMoveQueueItem={handleMoveQueueItem}
+            onRemoveQueueItem={handleRemoveQueueItem}
+            onRunQueuedNow={handleRunQueuedJob}
+            onClearQueue={handleClearQueue}
+            onSnapshotStartFrame={handleSnapshotStartFrame}
+          />
+        )}
+
+        {activeTab === 'characters' && (
+          <CharactersView
+            characters={characters}
+            onSaveCharacter={handleSaveCharacter}
+            onImportCharacters={handleImportCharacters}
+            onDeleteCharacter={handleDeleteCharacter}
+            onApplyCharacter={(char) => {
+              const res = handleApplyCharacter(char);
+              if (res.ok) {
+                setActiveTab('compose');
+              }
+              return res;
+            }}
+            onGoToCompose={() => setActiveTab('compose')}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryView
+            jobs={jobs}
+            onWatch={handleWatchJob}
+            onRemix={handleRemixJob}
+            onDelete={handleDeleteJob}
+            onClearAll={() => {
+              clearAdvanceTimer();
+              mediaByJobIdRef.current.clear();
+              setQueuedJobIds([]);
+              setJobs([]);
+              setSelectedJobId(null);
+            }}
+            onLoadLatest={handleLoadLatest}
+            onStartCompose={() => setActiveTab('compose')}
+          />
+        )}
+
+        {activeTab === 'schema' && (
+          <SchemaView
+            connection={connection}
+            params={params}
+            onTestConnection={() => runConnectionCheck()}
+            onOpenEndpointModal={() => setEndpointModalOpen(true)}
+          />
+        )}
+      </main>
+
+      <EndpointModal
+        open={endpointModalOpen}
+        connection={connection}
+        onClose={() => setEndpointModalOpen(false)}
+        onSaveUrl={handleSaveEndpoint}
+      />
+    </div>
+  );
+}

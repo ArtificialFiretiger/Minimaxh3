@@ -1,0 +1,1225 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Camera,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Dices,
+  Link2,
+  ListPlus,
+  Loader2,
+  Play,
+  Plus,
+  RotateCcw,
+  Square,
+  Users,
+  Volume2,
+} from 'lucide-react';
+import type {
+  CharacterProfile,
+  ConnectionInfo,
+  ExamplePrompt,
+  GenerationMedia,
+  GenerationParams,
+  LocalMediaFile,
+} from '../types';
+import {
+  ASPECT_RATIOS,
+  DURATIONS,
+  EXAMPLE_PROMPTS,
+  LANGUAGES,
+  LORA_OPTIONS,
+  QUALITY_PRESETS,
+  RESOLUTIONS,
+  SAMPLERS,
+  getComputeGuidance,
+  getDisplayLabel,
+} from '../lib/gradioConfig';
+import { fetchLoraInfo } from '../lib/gradioClient';
+import { fetchMediaFromUrl } from '../lib/mediaUrl';
+import { captureVideoFrame } from '../lib/videoFrame';
+import { MediaDropzone } from './MediaDropzone';
+
+interface ComposerPanelProps {
+  params: GenerationParams;
+  media: GenerationMedia;
+  connection: ConnectionInfo;
+  sessionHash: string;
+  isBusy: boolean;
+  isRunning: boolean;
+  submitLabel: string;
+  queueCount: number;
+  queueNotice: string | null;
+  characters: CharacterProfile[];
+  startFrameToken: number;
+  latestVideoUrl: string | null;
+  onParamsChange: (patch: Partial<GenerationParams>) => void;
+  onMediaChange: (patch: Partial<GenerationMedia>) => void;
+  onApplyExample: (example: ExamplePrompt) => void;
+  onApplyCharacter: (character: CharacterProfile) => { ok: boolean; message: string };
+  onOpenCharacters: () => void;
+  onReset: () => void;
+  onSubmit: () => void;
+  onEnqueue: () => void;
+  onStop: () => void;
+}
+
+export function ComposerPanel({
+  params,
+  media,
+  connection,
+  sessionHash,
+  isBusy,
+  isRunning,
+  submitLabel,
+  queueCount,
+  queueNotice,
+  characters,
+  startFrameToken,
+  latestVideoUrl,
+  onParamsChange,
+  onMediaChange,
+  onApplyExample,
+  onApplyCharacter,
+  onOpenCharacters,
+  onReset,
+  onSubmit,
+  onEnqueue,
+  onStop,
+}: ComposerPanelProps) {
+  const keyframesSectionRef = useRef<HTMLElement | null>(null);
+  const [framesOpen, setFramesOpen] = useState(true);
+  const [refsOpen, setRefsOpen] = useState(false);
+  const [lorasOpen, setLorasOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [lora1RemoteInfo, setLora1RemoteInfo] = useState<string>('');
+  const [lora2RemoteInfo, setLora2RemoteInfo] = useState<string>('');
+  const [batchUrlsOpen, setBatchUrlsOpen] = useState(false);
+  const [batchUrlsText, setBatchUrlsText] = useState('');
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
+  const [charFeedback, setCharFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [grabbingLastFrame, setGrabbingLastFrame] = useState(false);
+  const [keyframeFeedback, setKeyframeFeedback] = useState<{ ok: boolean; message: string } | null>(
+    null
+  );
+
+  const guidance = getComputeGuidance(params);
+  const refCount = media.references.filter(Boolean).length;
+  const voiceCount = media.voices.filter(Boolean).length;
+  const canSubmit = Boolean(params.scene.trim() || media.startFrame || refCount > 0);
+  const activeLoraCount =
+    (params.lora1 !== 'None' ? 1 : 0) +
+    (params.lora2 !== 'None' ? 1 : 0) +
+    (params.customLoraUrl.trim() || media.customLoraFile ? 1 : 0);
+
+  // Auto-open & reveal Keyframes section whenever a video frame is snapshotted into Start frame
+  useEffect(() => {
+    if (startFrameToken > 0) {
+      setFramesOpen(true);
+      setKeyframeFeedback({ ok: true, message: 'Captured video frame loaded into Start frame.' });
+      window.requestAnimationFrame(() => {
+        keyframesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+      const timer = window.setTimeout(() => setKeyframeFeedback(null), 3500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [startFrameToken]);
+
+  const handleGrabLastOutputFrame = async () => {
+    if (!latestVideoUrl || grabbingLastFrame) return;
+    setGrabbingLastFrame(true);
+    setKeyframeFeedback(null);
+    try {
+      const captured = await captureVideoFrame({ videoUrl: latestVideoUrl, mode: 'last' });
+      onMediaChange({ startFrame: captured.media });
+      setKeyframeFeedback({
+        ok: true,
+        message: `Last frame (${captured.width}×${captured.height}) loaded into Start frame.`,
+      });
+      window.setTimeout(() => setKeyframeFeedback(null), 3500);
+    } catch (err) {
+      setKeyframeFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to capture last video frame.',
+      });
+    } finally {
+      setGrabbingLastFrame(false);
+    }
+  };
+
+  const isOrbitActive =
+    params.lora1.includes('360° Orbit') || params.lora2.includes('360° Orbit');
+
+  const lora1Meta = LORA_OPTIONS.find((l) => l.value === params.lora1);
+  const lora2Meta = LORA_OPTIONS.find((l) => l.value === params.lora2);
+
+  const activeTriggers = params.autoTriggerWords
+    ? [lora1Meta?.triggerWord, lora2Meta?.triggerWord].filter((t): t is string => Boolean(t))
+    : [];
+
+  // Pull live recommended strength & description from /lora_info when connected
+  useEffect(() => {
+    if (params.lora1 === 'None') {
+      setLora1RemoteInfo('');
+      return;
+    }
+    if (connection.status !== 'connected') {
+      setLora1RemoteInfo('');
+      return;
+    }
+    let cancelled = false;
+    fetchLoraInfo(connection.baseUrl, 1, params.lora1, sessionHash)
+      .then((res) => {
+        if (cancelled) return;
+        setLora1RemoteInfo(res.info.replace(/^ℹ️\s*/, ''));
+        if (res.strength !== null) {
+          onParamsChange({ lora1Strength: res.strength });
+        }
+      })
+      .catch(() => {
+        // Fallback silently to local verified metadata
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [params.lora1, connection.status, connection.baseUrl, sessionHash]);
+
+  useEffect(() => {
+    if (params.lora2 === 'None') {
+      setLora2RemoteInfo('');
+      return;
+    }
+    if (connection.status !== 'connected') {
+      setLora2RemoteInfo('');
+      return;
+    }
+    let cancelled = false;
+    fetchLoraInfo(connection.baseUrl, 2, params.lora2, sessionHash)
+      .then((res) => {
+        if (cancelled) return;
+        setLora2RemoteInfo(res.info.replace(/^ℹ️\s*/, ''));
+        if (res.strength !== null) {
+          onParamsChange({ lora2Strength: res.strength });
+        }
+      })
+      .catch(() => {
+        // Fallback silently to local verified metadata
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [params.lora2, connection.status, connection.baseUrl, sessionHash]);
+
+  const handleSelectLora = (slot: 1 | 2, value: string) => {
+    const meta = LORA_OPTIONS.find((l) => l.value === value);
+    if (slot === 1) {
+      onParamsChange({
+        lora1: value,
+        lora1Strength: meta ? meta.recommendedStrength : 1,
+      });
+    } else {
+      onParamsChange({
+        lora2: value,
+        lora2Strength: meta ? meta.recommendedStrength : 1,
+      });
+    }
+  };
+
+  const handleReferenceChange = (index: number, next: LocalMediaFile | null) => {
+    const copy = [...media.references];
+    copy[index] = next;
+    onMediaChange({ references: copy });
+  };
+
+  const handleVoiceChange = (index: number, next: LocalMediaFile | null) => {
+    const copy = [...media.voices];
+    copy[index] = next;
+    onMediaChange({ voices: copy });
+  };
+
+  const handleCopyStartToEnd = () => {
+    if (!media.startFrame) return;
+    const clonedPreviewUrl = media.startFrame.file
+      ? URL.createObjectURL(media.startFrame.file)
+      : media.startFrame.previewUrl;
+    onMediaChange({
+      endFrame: {
+        ...media.startFrame,
+        previewUrl: clonedPreviewUrl,
+      },
+    });
+  };
+
+  const handleRandomSeed = () => {
+    onParamsChange({ seed: Math.floor(Math.random() * 2147483647) });
+  };
+
+  const handleBatchLoadReferences = async () => {
+    const urls = batchUrlsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!urls.length || batchLoading) return;
+
+    const emptyIndices = media.references
+      .map((item, idx) => (item === null ? idx : -1))
+      .filter((idx) => idx !== -1);
+
+    if (!emptyIndices.length) {
+      setBatchFeedback('All 9 reference slots are already filled.');
+      return;
+    }
+
+    setBatchLoading(true);
+    setBatchFeedback(null);
+    const updated = [...media.references];
+    let loaded = 0;
+    const errors: string[] = [];
+
+    const targets = urls.slice(0, emptyIndices.length);
+    for (let i = 0; i < targets.length; i++) {
+      const slotIdx = emptyIndices[i];
+      try {
+        const fetched = await fetchMediaFromUrl(targets[i], 'image');
+        updated[slotIdx] = fetched;
+        loaded += 1;
+      } catch (err) {
+        errors.push(`Ref ${slotIdx + 1}: ${err instanceof Error ? err.message : 'failed'}`);
+      }
+    }
+
+    onMediaChange({ references: updated });
+    setBatchLoading(false);
+
+    const skipped = urls.length > emptyIndices.length ? ` (${urls.length - emptyIndices.length} skipped — max 9 slots)` : '';
+    if (errors.length === 0) {
+      setBatchFeedback(`Loaded ${loaded} reference image${loaded === 1 ? '' : 's'}${skipped}.`);
+      setBatchUrlsText('');
+    } else {
+      setBatchFeedback(`Loaded ${loaded}${skipped}. ${errors.join(' · ')}`);
+    }
+  };
+
+  return (
+    <div className="flex flex-col border-b border-[#222732] lg:border-b-0 lg:border-r">
+      <div className="flex-1 divide-y divide-[#222732] px-4 sm:px-6">
+        {/* Section 1: Prompts & Audio */}
+        <section className="py-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="font-display text-xl font-semibold tracking-tight text-[#F1F3F7]">
+                New Generation
+              </h1>
+              <p className="mt-0.5 text-xs text-[#6E7789]">
+                MiniMax H3 Turbo · 24 fps video + 32 kHz stereo audio
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs text-[#6E7789] mr-1">Examples:</span>
+              {EXAMPLE_PROMPTS.map((ex) => (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={() => onApplyExample(ex)}
+                  className="rounded-md border border-[#2C3342] bg-[#12151B] px-2.5 py-1 text-xs font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                >
+                  {ex.title}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="scene-input" className="block text-xs font-medium text-[#C4CBD8]">
+              Scene and action
+            </label>
+            <textarea
+              id="scene-input"
+              rows={4}
+              value={params.scene}
+              onChange={(e) => onParamsChange({ scene: e.target.value })}
+              placeholder="Describe subject, action, camera movement, and lighting (or paste a full H3-structured prompt)."
+              className="w-full resize-y rounded-md border border-[#2C3342] bg-[#12151B] px-3 py-2.5 text-sm leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+            />
+            {activeTriggers.length > 0 && (
+              <p className="text-xs text-[#9BA3B4]">
+                Auto-added trigger words:{' '}
+                <span className="font-mono text-[#E59F3D]">{activeTriggers.join(' · ')}</span>
+              </p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+            <div className="space-y-1.5 sm:col-span-8">
+              <label htmlFor="spoken-input" className="block text-xs font-medium text-[#9BA3B4]">
+                Spoken line (optional lip-synced dialogue)
+              </label>
+              <input
+                id="spoken-input"
+                type="text"
+                value={params.spokenLine}
+                onChange={(e) => onParamsChange({ spokenLine: e.target.value })}
+                placeholder="Exact words the character says"
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              />
+            </div>
+
+            <div className="space-y-1.5 sm:col-span-4">
+              <label htmlFor="language-select" className="block text-xs font-medium text-[#9BA3B4]">
+                Language
+              </label>
+              <select
+                id="language-select"
+                value={params.language}
+                onChange={(e) => onParamsChange({ language: e.target.value })}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              >
+                {LANGUAGES.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="sfx-input" className="block text-xs font-medium text-[#9BA3B4]">
+                Sound effects and ambience (optional)
+              </label>
+              <input
+                id="sfx-input"
+                type="text"
+                value={params.soundEffects}
+                onChange={(e) => onParamsChange({ soundEffects: e.target.value })}
+                placeholder="Rain on pavement, distant traffic..."
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="bgm-input" className="block text-xs font-medium text-[#9BA3B4]">
+                Background music (optional)
+              </label>
+              <input
+                id="bgm-input"
+                type="text"
+                value={params.backgroundMusic}
+                onChange={(e) => onParamsChange({ backgroundMusic: e.target.value })}
+                placeholder="Soft lo-fi jazz, sustained cellos..."
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Section 2: Core Output Settings */}
+        <section className="py-6 space-y-5">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold text-[#F1F3F7]">Output Settings</h2>
+            <span
+              className={`flex items-center gap-1.5 font-mono text-xs tabular-nums ${
+                guidance.lowVramRisk ? 'text-[#E59F3D]' : 'text-[#6E7789]'
+              }`}
+            >
+              {guidance.lowVramRisk && <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />}
+              {guidance.label}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="space-y-1.5">
+              <label htmlFor="resolution-select" className="block text-xs font-medium text-[#9BA3B4]">
+                Resolution
+              </label>
+              <select
+                id="resolution-select"
+                value={params.resolution}
+                onChange={(e) => onParamsChange({ resolution: e.target.value })}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              >
+                {RESOLUTIONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="aspect-select" className="block text-xs font-medium text-[#9BA3B4]">
+                Aspect ratio
+              </label>
+              <select
+                id="aspect-select"
+                value={params.aspectRatio}
+                onChange={(e) => onParamsChange({ aspectRatio: e.target.value })}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              >
+                {ASPECT_RATIOS.map((a) => (
+                  <option key={a} value={a}>
+                    {a}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="duration-select" className="block text-xs font-medium text-[#9BA3B4]">
+                Duration
+              </label>
+              <select
+                id="duration-select"
+                value={params.duration}
+                onChange={(e) => onParamsChange({ duration: e.target.value })}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 font-mono text-sm tabular-nums text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              >
+                {DURATIONS.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="quality-select" className="block text-xs font-medium text-[#9BA3B4]">
+                Quality preset
+              </label>
+              <select
+                id="quality-select"
+                value={params.qualityPreset}
+                onChange={(e) => onParamsChange({ qualityPreset: e.target.value })}
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              >
+                {QUALITY_PRESETS.map((q) => (
+                  <option key={q} value={q}>
+                    {getDisplayLabel(q)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="w-full sm:w-52 space-y-1.5">
+              <label htmlFor="seed-input" className="block text-xs font-medium text-[#9BA3B4]">
+                Seed (-1 for random)
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  id="seed-input"
+                  type="number"
+                  step={1}
+                  value={params.seed}
+                  onChange={(e) =>
+                    onParamsChange({
+                      seed: Number.isNaN(parseInt(e.target.value, 10))
+                        ? -1
+                        : parseInt(e.target.value, 10),
+                    })
+                  }
+                  className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 font-mono text-sm tabular-nums text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                />
+                <button
+                  type="button"
+                  onClick={handleRandomSeed}
+                  title="Pick random fixed seed"
+                  aria-label="Pick random fixed seed"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[#2C3342] bg-[#12151B] text-[#9BA3B4] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                >
+                  <Dices className="h-4 w-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onParamsChange({ seed: -1 })}
+                  className="h-10 shrink-0 rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-xs font-medium text-[#9BA3B4] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                >
+                  Random
+                </button>
+              </div>
+            </div>
+            <p className="text-xs text-[#6E7789] pb-2">
+              480p + 5 s is the T4 sweet spot; time grows with the square of length × resolution.
+            </p>
+          </div>
+        </section>
+
+        {/* Section 3: Start / End Frames */}
+        <section ref={keyframesSectionRef} className="py-4">
+          <button
+            type="button"
+            onClick={() => setFramesOpen((v) => !v)}
+            className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+            aria-expanded={framesOpen}
+          >
+            <div className="flex items-center gap-2">
+              {framesOpen ? (
+                <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              )}
+              <span className="text-sm font-semibold text-[#F1F3F7]">Keyframes</span>
+              <span className="text-xs text-[#6E7789]">
+                {media.startFrame || media.endFrame
+                  ? [media.startFrame ? 'Start' : null, media.endFrame ? 'End' : null]
+                      .filter(Boolean)
+                      .join(' + ')
+                  : 'Optional image-to-video or interpolation'}
+              </span>
+            </div>
+          </button>
+
+          {framesOpen && (
+            <div className="mt-4 space-y-3 pb-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <MediaDropzone
+                  label="Start frame (optional)"
+                  accept="image/*"
+                  kind="image"
+                  value={media.startFrame}
+                  onChange={(next) => onMediaChange({ startFrame: next })}
+                  hint="Drop start frame or click to upload"
+                />
+                <MediaDropzone
+                  label="End frame (optional)"
+                  accept="image/*"
+                  kind="image"
+                  value={media.endFrame}
+                  onChange={(next) => onMediaChange({ endFrame: next })}
+                  hint="Drop end frame for interpolation"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6E7789]">
+                <span>Start only animates the image; start + end interpolates between both frames.</span>
+                <div className="flex flex-wrap items-center gap-3">
+                  {latestVideoUrl && (
+                    <button
+                      type="button"
+                      onClick={handleGrabLastOutputFrame}
+                      disabled={grabbingLastFrame}
+                      className="flex items-center gap-1.5 font-medium text-[#E59F3D] hover:text-[#F0AF52] disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      {grabbingLastFrame ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      Use last output frame
+                    </button>
+                  )}
+                  {media.startFrame && (
+                    <button
+                      type="button"
+                      onClick={handleCopyStartToEnd}
+                      className={`flex items-center gap-1.5 font-medium transition-colors whitespace-nowrap ${
+                        isOrbitActive
+                          ? 'text-[#E59F3D] hover:text-[#F0AF52]'
+                          : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
+                      }`}
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      Mirror start frame to end
+                    </button>
+                  )}
+                </div>
+              </div>
+              {keyframeFeedback && (
+                <p
+                  className={`text-xs ${
+                    keyframeFeedback.ok ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                  }`}
+                >
+                  {keyframeFeedback.message}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Section 4: Identity References & Voice Cloning */}
+        <section className="py-4">
+          <button
+            type="button"
+            onClick={() => setRefsOpen((v) => !v)}
+            className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+            aria-expanded={refsOpen}
+          >
+            <div className="flex items-center gap-2">
+              {refsOpen ? (
+                <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              )}
+              <span className="text-sm font-semibold text-[#F1F3F7]">References &amp; Voice Cloning</span>
+              <span className="text-xs font-mono tabular-nums text-[#6E7789]">
+                {refCount > 0 || voiceCount > 0
+                  ? `${refCount}/9 images · ${voiceCount}/3 voices`
+                  : 'Up to 9 images · 3 voices'}
+              </span>
+            </div>
+          </button>
+
+          {refsOpen && (
+            <div className="mt-4 space-y-5 pb-2">
+              {/* Character Library Quick Cast Bar */}
+              <div className="space-y-2.5 rounded-md border border-[#222732] bg-[#0E1116] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-[#F1F3F7]">
+                      Character Library
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
+                      {characters.length}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenCharacters}
+                    className="flex items-center gap-1 text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    {characters.length > 0 ? 'Manage characters' : 'Create character'}
+                  </button>
+                </div>
+
+                {characters.length === 0 ? (
+                  <p className="text-xs text-[#6E7789]">
+                    Save reusable characters (reference image + voice WAV) in the Characters tab to
+                    populate slots in one click.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {characters.map((char) => (
+                      <button
+                        key={char.id}
+                        type="button"
+                        onClick={() => {
+                          const res = onApplyCharacter(char);
+                          setCharFeedback(res);
+                          window.setTimeout(() => setCharFeedback(null), 3200);
+                        }}
+                        className="group flex items-center gap-2 rounded-md border border-[#2C3342] bg-[#12151B] p-1.5 pr-3 text-left transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                      >
+                        <div className="h-8 w-8 shrink-0 overflow-hidden rounded-sm bg-[#07080A] border border-[#222732] flex items-center justify-center">
+                          {char.image ? (
+                            <img
+                              src={char.image.previewUrl}
+                              alt={char.name}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[#F1F3F7] group-hover:text-[#FDE6B8] truncate max-w-[130px]">
+                            + {char.name}
+                          </p>
+                          <p className="font-mono text-[10px] text-[#6E7789]">
+                            {char.image && char.audio
+                              ? 'Image + Voice'
+                              : char.image
+                                ? 'Image'
+                                : 'Voice'}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {charFeedback && (
+                  <p
+                    className={`text-xs ${
+                      charFeedback.ok ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                    }`}
+                  >
+                    {charFeedback.message}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-[#6E7789]">
+                    References keep identity and appearance in a new scene. Voice N clones the voice of Reference N.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchUrlsOpen((v) => !v);
+                      setBatchFeedback(null);
+                    }}
+                    className={`flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      batchUrlsOpen ? 'text-[#E59F3D]' : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
+                    }`}
+                  >
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Paste multiple URLs
+                  </button>
+                </div>
+
+                {batchUrlsOpen && (
+                  <div className="space-y-2 rounded-md border border-[#2C3342] bg-[#12151B] p-3">
+                    <textarea
+                      rows={3}
+                      value={batchUrlsText}
+                      onChange={(e) => setBatchUrlsText(e.target.value)}
+                      placeholder={'Paste one image URL per line to fill open slots:\nhttps://.../char1.png\nhttps://.../char2.jpg'}
+                      className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#9BA3B4]">
+                        {batchFeedback || `${media.references.filter((r) => !r).length} empty slots available`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleBatchLoadReferences}
+                        disabled={batchLoading || !batchUrlsText.trim()}
+                        className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] disabled:opacity-45 whitespace-nowrap"
+                      >
+                        {batchLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                        Load URLs
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5">
+                  {media.references.map((refFile, idx) => (
+                    <MediaDropzone
+                      key={`ref-${idx}`}
+                      label={`Ref ${idx + 1}`}
+                      accept="image/*"
+                      kind="image"
+                      compact
+                      value={refFile}
+                      onChange={(next) => handleReferenceChange(idx, next)}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="ref-labels" className="block text-xs font-medium text-[#9BA3B4]">
+                  Who or what is in each reference (comma separated, optional)
+                </label>
+                <input
+                  id="ref-labels"
+                  type="text"
+                  value={params.referenceLabels}
+                  onChange={(e) => onParamsChange({ referenceLabels: e.target.value })}
+                  placeholder="the woman in red, the robot dog, the old castle"
+                  className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                {media.voices.map((voiceFile, idx) => (
+                  <MediaDropzone
+                    key={`voice-${idx}`}
+                    label={`Voice ${idx + 1} (2–15 s)`}
+                    accept="audio/*"
+                    kind="audio"
+                    value={voiceFile}
+                    onChange={(next) => handleVoiceChange(idx, next)}
+                    hint="Upload audio clip"
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Section 5: LoRAs */}
+        <section className="py-4">
+          <button
+            type="button"
+            onClick={() => setLorasOpen((v) => !v)}
+            className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+            aria-expanded={lorasOpen}
+          >
+            <div className="flex items-center gap-2">
+              {lorasOpen ? (
+                <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              )}
+              <span className="text-sm font-semibold text-[#F1F3F7]">LoRA Adapters</span>
+              <span className="text-xs font-mono tabular-nums text-[#6E7789]">
+                {activeLoraCount > 0 ? `${activeLoraCount} active` : 'None active'}
+              </span>
+            </div>
+          </button>
+
+          {lorasOpen && (
+            <div className="mt-4 space-y-5 pb-2">
+              {/* LoRA 1 */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+                  <div className="space-y-1.5 sm:col-span-8">
+                    <label htmlFor="lora1-select" className="block text-xs font-medium text-[#9BA3B4]">
+                      LoRA 1
+                    </label>
+                    <select
+                      id="lora1-select"
+                      value={params.lora1}
+                      onChange={(e) => handleSelectLora(1, e.target.value)}
+                      className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                    >
+                      {LORA_OPTIONS.map((l) => (
+                        <option key={l.value} value={l.value}>
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-4">
+                    <div className="flex items-center justify-between text-xs">
+                      <label htmlFor="lora1-strength" className="font-medium text-[#9BA3B4]">
+                        Strength 1
+                      </label>
+                      <span className="font-mono tabular-nums text-[#F1F3F7]">
+                        {params.lora1Strength.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      id="lora1-strength"
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={params.lora1Strength}
+                      onChange={(e) => onParamsChange({ lora1Strength: parseFloat(e.target.value) })}
+                      className="w-full h-10 cursor-pointer"
+                    />
+                  </div>
+                </div>
+                {(lora1RemoteInfo || lora1Meta?.description) && (
+                  <p className="text-xs text-[#6E7789]">
+                    {lora1RemoteInfo || lora1Meta?.description}
+                    {!lora1RemoteInfo && lora1Meta?.triggerWord && (
+                      <>
+                        {' '}
+                        Trigger:{' '}
+                        <span className="font-mono text-[#E59F3D]">{lora1Meta.triggerWord}</span>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+
+              {/* LoRA 2 */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+                  <div className="space-y-1.5 sm:col-span-8">
+                    <label htmlFor="lora2-select" className="block text-xs font-medium text-[#9BA3B4]">
+                      LoRA 2
+                    </label>
+                    <select
+                      id="lora2-select"
+                      value={params.lora2}
+                      onChange={(e) => handleSelectLora(2, e.target.value)}
+                      className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                    >
+                      {LORA_OPTIONS.map((l) => (
+                        <option key={l.value} value={l.value}>
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-4">
+                    <div className="flex items-center justify-between text-xs">
+                      <label htmlFor="lora2-strength" className="font-medium text-[#9BA3B4]">
+                        Strength 2
+                      </label>
+                      <span className="font-mono tabular-nums text-[#F1F3F7]">
+                        {params.lora2Strength.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      id="lora2-strength"
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={params.lora2Strength}
+                      onChange={(e) => onParamsChange({ lora2Strength: parseFloat(e.target.value) })}
+                      className="w-full h-10 cursor-pointer"
+                    />
+                  </div>
+                </div>
+                {(lora2RemoteInfo || lora2Meta?.description) && (
+                  <p className="text-xs text-[#6E7789]">
+                    {lora2RemoteInfo || lora2Meta?.description}
+                    {!lora2RemoteInfo && lora2Meta?.triggerWord && (
+                      <>
+                        {' '}
+                        Trigger:{' '}
+                        <span className="font-mono text-[#E59F3D]">{lora2Meta.triggerWord}</span>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+
+              {/* Custom LoRA */}
+              <div className="space-y-3 border-t border-[#1D222D] pt-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+                  <div className="space-y-1.5 sm:col-span-8">
+                    <label htmlFor="custom-lora-url" className="block text-xs font-medium text-[#9BA3B4]">
+                      Custom LoRA URL (Hugging Face .safetensors)
+                    </label>
+                    <input
+                      id="custom-lora-url"
+                      type="url"
+                      value={params.customLoraUrl}
+                      onChange={(e) => onParamsChange({ customLoraUrl: e.target.value })}
+                      placeholder="https://huggingface.co/user/repo/resolve/main/lora.safetensors"
+                      className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-4">
+                    <div className="flex items-center justify-between text-xs">
+                      <label htmlFor="custom-lora-strength" className="font-medium text-[#9BA3B4]">
+                        Custom strength
+                      </label>
+                      <span className="font-mono tabular-nums text-[#F1F3F7]">
+                        {params.customLoraStrength.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      id="custom-lora-strength"
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={params.customLoraStrength}
+                      onChange={(e) =>
+                        onParamsChange({ customLoraStrength: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-10 cursor-pointer"
+                    />
+                  </div>
+                </div>
+
+                <MediaDropzone
+                  label="Or upload a local .safetensors file"
+                  accept=".safetensors"
+                  kind="file"
+                  value={media.customLoraFile}
+                  onChange={(next) => onMediaChange({ customLoraFile: next })}
+                  hint="Select a .safetensors adapter"
+                />
+
+                <label className="flex items-center gap-2.5 text-xs text-[#C4CBD8] cursor-pointer select-none pt-1">
+                  <input
+                    type="checkbox"
+                    checked={params.autoTriggerWords}
+                    onChange={(e) => onParamsChange({ autoTriggerWords: e.target.checked })}
+                    className="h-4 w-4 rounded border-[#313847] bg-[#12151B] accent-[#E59F3D]"
+                  />
+                  <span>Automatically add each LoRA&apos;s trigger words to the prompt</span>
+                </label>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Section 6: Advanced Sampler */}
+        <section className="py-4">
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+            aria-expanded={advancedOpen}
+          >
+            <div className="flex items-center gap-2">
+              {advancedOpen ? (
+                <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              )}
+              <span className="text-sm font-semibold text-[#F1F3F7]">Sampler &amp; Schedule</span>
+              <span className="font-mono text-xs tabular-nums text-[#6E7789]">
+                {params.sampler} · shift {params.flowShift} · {guidance.steps} steps
+              </span>
+            </div>
+          </button>
+
+          {advancedOpen && (
+            <div className="mt-4 grid grid-cols-1 gap-5 pb-2 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <label htmlFor="sampler-select" className="block text-xs font-medium text-[#9BA3B4]">
+                  Sampler
+                </label>
+                <select
+                  id="sampler-select"
+                  value={params.sampler}
+                  onChange={(e) => onParamsChange({ sampler: e.target.value })}
+                  className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 font-mono text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                >
+                  {SAMPLERS.map((s) => (
+                    <option key={s.value} value={s.value}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#6E7789]">
+                  {SAMPLERS.find((s) => s.value === params.sampler)?.description}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="flow-shift" className="font-medium text-[#9BA3B4]">
+                    Flow shift (video)
+                  </label>
+                  <span className="font-mono tabular-nums text-[#F1F3F7]">
+                    {params.flowShift.toFixed(1)}
+                  </span>
+                </div>
+                <input
+                  id="flow-shift"
+                  type="range"
+                  min={1}
+                  max={16}
+                  step={0.5}
+                  value={params.flowShift}
+                  onChange={(e) => onParamsChange({ flowShift: parseFloat(e.target.value) })}
+                  className="w-full h-10 cursor-pointer"
+                />
+                <p className="text-[11px] text-[#6E7789]">Range 1.0–16.0 (default 12.0)</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="custom-steps" className="font-medium text-[#9BA3B4]">
+                    Custom steps
+                  </label>
+                  <span className="font-mono tabular-nums text-[#F1F3F7]">
+                    {params.customSteps === 0 ? 'Preset' : params.customSteps}
+                  </span>
+                </div>
+                <input
+                  id="custom-steps"
+                  type="range"
+                  min={0}
+                  max={12}
+                  step={1}
+                  value={params.customSteps}
+                  onChange={(e) => onParamsChange({ customSteps: parseInt(e.target.value, 10) })}
+                  className="w-full h-10 cursor-pointer"
+                />
+                <p className="text-[11px] text-[#6E7789]">Set 0 to follow the quality preset</p>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Sticky Submission Bar */}
+      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 border-t border-[#222732] bg-[#0B0D10]/95 px-4 py-3.5 backdrop-blur-sm sm:px-6">
+        <div className="flex items-center gap-2 font-mono text-xs tabular-nums text-[#9BA3B4] min-w-0 truncate">
+          {queueNotice ? (
+            <span className="font-sans text-xs font-medium text-[#E59F3D]">{queueNotice}</span>
+          ) : (
+            <>
+              <span>{params.resolution.split(' ')[0]}</span>
+              <span aria-hidden="true">·</span>
+              <span>{params.duration}</span>
+              <span aria-hidden="true">·</span>
+              <span>{guidance.steps} steps</span>
+              <span aria-hidden="true">·</span>
+              <span className="hidden sm:inline">{params.sampler}</span>
+              {params.seed !== -1 && (
+                <>
+                  <span aria-hidden="true" className="hidden sm:inline">·</span>
+                  <span className="hidden sm:inline">seed {params.seed}</span>
+                </>
+              )}
+              {queueCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E59F3D]">{queueCount} queued</span>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onReset}
+            disabled={isBusy}
+            className="flex h-10 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-xs font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Reset</span>
+          </button>
+
+          {isRunning || isBusy ? (
+            <>
+              {isRunning && (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="flex h-10 items-center gap-1.5 rounded-md border border-[#DC2626]/60 bg-[#DC2626]/15 px-3.5 text-xs font-semibold text-[#FCA5A5] transition-colors hover:bg-[#DC2626]/25 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+                >
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  Stop
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onEnqueue}
+                disabled={!canSubmit}
+                className="flex h-10 items-center gap-2 rounded-md bg-[#E59F3D] px-4 text-sm font-semibold text-[#0B0D10] transition-colors hover:bg-[#F0AF52] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0D10]"
+              >
+                <ListPlus className="h-4 w-4" aria-hidden="true" />
+                <span>Add to Queue</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onEnqueue}
+                disabled={!canSubmit}
+                className="flex h-10 items-center gap-1.5 rounded-md border border-[#313847] bg-[#12151B] px-3.5 text-xs font-semibold text-[#F1F3F7] transition-colors hover:border-[#475066] hover:bg-[#171B23] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+              >
+                <ListPlus className="h-4 w-4" aria-hidden="true" />
+                <span>Queue</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSubmit}
+                disabled={!canSubmit}
+                className="flex h-10 items-center gap-2 rounded-md bg-[#E59F3D] px-5 text-sm font-semibold text-[#0B0D10] transition-colors hover:bg-[#F0AF52] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0D10]"
+              >
+                {isBusy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                )}
+                <span>{isBusy ? submitLabel : 'Generate Video'}</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

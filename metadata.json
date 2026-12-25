@@ -1,0 +1,6 @@
+{
+  "name": "H3 Studio",
+  "description": "Frontend console for submitting and monitoring MiniMax H3 Turbo video and audio generations via Gradio API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
