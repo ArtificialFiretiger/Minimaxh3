@@ -3,12 +3,14 @@ import {
   ArrowDown,
   ArrowUp,
   Camera,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
   Download,
   Film,
   FolderOpen,
+  HardDriveUpload,
   ListOrdered,
   Loader2,
   Pause,
@@ -21,6 +23,7 @@ import {
 import { useRef, useState } from 'react';
 import type { AiProgressPayload, JobRecord, JobStatus, LocalMediaFile, StatusLogEntry } from '../types';
 import { formatElapsed, formatRelativeTime } from '../lib/gradioClient';
+import { isAlreadyServerVideoUrl, toAbsoluteServerUrl } from '../lib/serverVideos';
 import { captureVideoFrame } from '../lib/videoFrame';
 
 interface MonitorPanelProps {
@@ -52,6 +55,7 @@ interface MonitorPanelProps {
   onRunQueuedNow: (jobId: string) => void;
   onClearQueue: () => void;
   onSnapshotStartFrame: (media: LocalMediaFile, info: string) => void;
+  onPullToServerFolder: (url: string, pathHint?: string | null, prompt?: string, jobId?: string) => Promise<void>;
 }
 
 const STATUS_META: Record<JobStatus, { label: string; color: string; Icon: typeof Clock }> = {
@@ -94,14 +98,25 @@ export function MonitorPanel({
   onRunQueuedNow,
   onClearQueue,
   onSnapshotStartFrame,
+  onPullToServerFolder,
 }: MonitorPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copiedVideoUrl, setCopiedVideoUrl] = useState(false);
+  const [savingToFolder, setSavingToFolder] = useState(false);
   const [capturingMode, setCapturingMode] = useState<'last' | 'current' | null>(null);
   const [captureNotice, setCaptureNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const meta = STATUS_META[status];
   const StatusIcon = meta.Icon;
   const isSpinning = status === 'uploading' || status === 'submitting' || status === 'running';
+  const resolvedCopyUrl = activeJob?.serverVideoUrl
+    ? toAbsoluteServerUrl(activeJob.serverVideoUrl)
+    : videoUrl
+      ? toAbsoluteServerUrl(videoUrl)
+      : null;
+  const isSavedOnServer = Boolean(
+    activeJob?.serverVideoUrl || (videoUrl && isAlreadyServerVideoUrl(videoUrl))
+  );
 
   const handleCaptureFrame = async (captureMode: 'last' | 'current') => {
     if (!videoUrl || capturingMode) return;
@@ -137,6 +152,40 @@ export function MonitorPanel({
       window.setTimeout(() => setCopiedLogs(false), 1800);
     } catch {
       // clipboard blocked
+    }
+  };
+
+  const handleCopyVideoUrl = async () => {
+    if (!resolvedCopyUrl) return;
+    try {
+      await navigator.clipboard.writeText(resolvedCopyUrl);
+      setCopiedVideoUrl(true);
+      window.setTimeout(() => setCopiedVideoUrl(false), 1800);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
+  const handleManualPull = async () => {
+    if (!videoUrl || savingToFolder) return;
+    setSavingToFolder(true);
+    setCaptureNotice(null);
+    try {
+      await onPullToServerFolder(
+        videoUrl,
+        videoPath,
+        activeJob?.params.scene,
+        activeJob?.id
+      );
+      setCaptureNotice({ ok: true, text: 'Saved video to server /videos folder.' });
+      window.setTimeout(() => setCaptureNotice(null), 3200);
+    } catch (err) {
+      setCaptureNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to save video to server folder.',
+      });
+    } finally {
+      setSavingToFolder(false);
     }
   };
 
@@ -381,8 +430,39 @@ export function MonitorPanel({
                     )}
                     Current frame
                   </button>
+                  {resolvedCopyUrl && (
+                    <button
+                      type="button"
+                      onClick={handleCopyVideoUrl}
+                      className="flex h-9 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-xs font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                      title={resolvedCopyUrl}
+                    >
+                      {copiedVideoUrl ? (
+                        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {copiedVideoUrl ? 'Copied URL' : 'Copy URL'}
+                    </button>
+                  )}
+                  {!isSavedOnServer && (
+                    <button
+                      type="button"
+                      onClick={handleManualPull}
+                      disabled={savingToFolder}
+                      className="flex h-9 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-xs font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                      title="Download this video into the server /videos folder"
+                    >
+                      {savingToFolder ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <HardDriveUpload className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      Save to /videos
+                    </button>
+                  )}
                   <a
-                    href={videoUrl}
+                    href={activeJob?.serverVideoUrl || videoUrl}
                     download={videoPath ? videoPath.split('/').pop() : 'h3-generation.mp4'}
                     target="_blank"
                     rel="noreferrer"

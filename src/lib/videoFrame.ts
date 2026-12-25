@@ -1,4 +1,5 @@
 import type { LocalMediaFile } from '../types';
+import { getFetchMediaEndpoint } from './serverVideos';
 
 export interface CapturedVideoFrame {
   media: LocalMediaFile;
@@ -256,7 +257,8 @@ async function fetchVideoAsBlobUrl(videoUrl: string): Promise<string> {
     // Cross-origin blocked in browser; fall back to server proxy below
   }
 
-  const proxied = await fetch('/api/fetch-media', {
+  const proxyEndpoint = await getFetchMediaEndpoint();
+  const proxied = await fetch(proxyEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: videoUrl, kind: 'video' }),

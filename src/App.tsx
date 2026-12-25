@@ -15,6 +15,7 @@ import type {
   JobRecord,
   JobStatus,
   LocalMediaFile,
+  ServerVideoRecord,
   StatusLogEntry,
 } from './types';
 import { DEFAULT_ENDPOINT_URL, DEFAULT_PARAMS, STORAGE_KEYS } from './lib/gradioConfig';
@@ -24,6 +25,12 @@ import {
   loadCharactersFromDb,
   saveCharacterToDb,
 } from './lib/characterStore';
+import {
+  deleteServerVideo,
+  isAlreadyServerVideoUrl,
+  listServerVideos,
+  pullVideoToServer,
+} from './lib/serverVideos';
 import {
   checkConnection,
   createSessionHash,
@@ -166,6 +173,10 @@ export default function App() {
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
   const [startFrameToken, setStartFrameToken] = useState<number>(0);
+  const [serverVideos, setServerVideos] = useState<ServerVideoRecord[]>([]);
+  const [serverVideosLoading, setServerVideosLoading] = useState<boolean>(false);
+  const [serverVideosError, setServerVideosError] = useState<string | null>(null);
+  const pullingUrlsRef = useRef<Set<string>>(new Set());
 
   // Refs synced with latest state for stable timers/callbacks
   const jobsRef = useRef<JobRecord[]>(jobs);
@@ -285,6 +296,58 @@ export default function App() {
     }, 2000);
   }, [clearAdvanceTimer]);
 
+  const refreshServerVideos = useCallback(async () => {
+    setServerVideosLoading(true);
+    setServerVideosError(null);
+    try {
+      const { videos } = await listServerVideos();
+      setServerVideos(videos);
+    } catch (err) {
+      setServerVideosError(
+        err instanceof Error ? err.message : 'Unable to read server /videos folder.'
+      );
+    } finally {
+      setServerVideosLoading(false);
+    }
+  }, []);
+
+  const pullCompletedVideoToServer = useCallback(
+    async (
+      remoteUrl: string,
+      pathHint?: string | null,
+      promptText?: string,
+      jobId?: string | null
+    ) => {
+      if (!remoteUrl || isAlreadyServerVideoUrl(remoteUrl)) return;
+      if (pullingUrlsRef.current.has(remoteUrl)) return;
+      pullingUrlsRef.current.add(remoteUrl);
+      try {
+        const saved = await pullVideoToServer({
+          url: remoteUrl,
+          filename: pathHint ? basename(pathHint) : undefined,
+          prompt: promptText,
+        });
+        setServerVideos((prev) => {
+          const rest = prev.filter((v) => v.name !== saved.name);
+          return [saved, ...rest];
+        });
+        if (jobId) {
+          updateJob(jobId, {
+            serverVideoUrl: saved.url,
+            thumbnailUrl: saved.thumbnailUrl,
+          });
+        }
+        appendLog('latest', `Saved to /videos/${saved.name}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to pull video to /videos.';
+        appendLog('error', `Server video archive: ${msg}`);
+      } finally {
+        pullingUrlsRef.current.delete(remoteUrl);
+      }
+    },
+    [updateJob, appendLog]
+  );
+
   /**
    * Single idempotent completion/failure/stop transition for the currently running job.
    * Prevents race conditions between /aiq_progress, /poll_job, and queue advancement.
@@ -343,6 +406,15 @@ export default function App() {
             ? `Completed: ${basename(finalVideoPath)}`
             : finalMessage || 'Generation completed.'
         );
+        if (finalVideoUrl) {
+          const completedJob = jobId ? jobsRef.current.find((j) => j.id === jobId) : undefined;
+          void pullCompletedVideoToServer(
+            finalVideoUrl,
+            finalVideoPath,
+            completedJob?.params.scene,
+            jobId
+          );
+        }
         scheduleNextQueuedJob();
       } else if (outcome === 'stopped') {
         clearAdvanceTimer();
@@ -356,7 +428,7 @@ export default function App() {
         appendLog('queue', 'Queue paused after error. Resume when ready.');
       }
     },
-    [updateJob, appendLog, scheduleNextQueuedJob, clearAdvanceTimer]
+    [updateJob, appendLog, pullCompletedVideoToServer, scheduleNextQueuedJob, clearAdvanceTimer]
   );
 
   const runConnectionCheck = useCallback(
@@ -615,12 +687,13 @@ export default function App() {
     runPollRef.current = runPoll;
   }, [runPoll]);
 
-  // Load saved Character Library profiles from IndexedDB on mount
+  // Load saved Character Library profiles & server /videos archive on mount
   useEffect(() => {
     loadCharactersFromDb().then((loaded) => {
       setCharacters(loaded);
     });
-  }, []);
+    refreshServerVideos();
+  }, [refreshServerVideos]);
 
   // Check endpoint connectivity, reconcile stale local jobs, and sync server state on mount
   useEffect(() => {
@@ -1198,9 +1271,16 @@ export default function App() {
             status: 'completed',
             statusMessage: fullStatus || 'Loaded latest video from server.',
           });
+          const targetJob = jobsRef.current.find((j) => j.id === targetId);
+          void pullCompletedVideoToServer(bestUrl, bestPath, targetJob?.params.scene, targetId);
         } else {
           const recoveredId = makeId('job');
           const now = new Date().toISOString();
+          const sceneText =
+            params.scene ||
+            basename(bestPath) ||
+            liveProgress?.video ||
+            'Recovered server video';
           const recovered: JobRecord = {
             id: recoveredId,
             createdAt: now,
@@ -1212,11 +1292,7 @@ export default function App() {
             videoPath: bestPath,
             params: {
               ...params,
-              scene:
-                params.scene ||
-                basename(bestPath) ||
-                liveProgress?.video ||
-                'Recovered server video',
+              scene: sceneText,
             },
             hasStartFrame: false,
             hasEndFrame: false,
@@ -1225,6 +1301,7 @@ export default function App() {
           };
           setSelectedJobId(recoveredId);
           setJobs((prev) => [recovered, ...prev]);
+          void pullCompletedVideoToServer(bestUrl, bestPath, sceneText, recoveredId);
         }
       }
     } catch (err) {
@@ -1232,13 +1309,13 @@ export default function App() {
       setStatusMessage(msg);
       appendLog('error', msg);
     }
-  }, [params, resolveCompletedArtifacts, appendLog, updateJob]);
+  }, [params, resolveCompletedArtifacts, appendLog, updateJob, pullCompletedVideoToServer]);
 
   const handleSelectJob = useCallback((job: JobRecord) => {
     setSelectedJobId(job.id);
     setStatus(job.status);
     setStatusMessage(job.statusMessage);
-    setVideoUrl(job.videoUrl);
+    setVideoUrl(job.serverVideoUrl || job.videoUrl);
     setVideoPath(job.videoPath);
     setElapsedMs(job.durationMs ?? 0);
   }, []);
@@ -1250,6 +1327,27 @@ export default function App() {
     },
     [handleSelectJob]
   );
+
+  const handleWatchServerVideo = useCallback((video: ServerVideoRecord) => {
+    setSelectedJobId(null);
+    setStatus('completed');
+    setStatusMessage(video.prompt || `Loaded ${video.name} from /videos.`);
+    setVideoUrl(video.url);
+    setVideoPath(video.name);
+    setElapsedMs(0);
+    setActiveTab('monitor');
+  }, []);
+
+  const handleDeleteServerVideo = useCallback(async (name: string) => {
+    await deleteServerVideo(name);
+    setServerVideos((prev) => prev.filter((v) => v.name !== name));
+  }, []);
+
+  const handleServerThumbnailSaved = useCallback((name: string, thumbnailUrl: string) => {
+    setServerVideos((prev) =>
+      prev.map((v) => (v.name === name ? { ...v, thumbnailUrl } : v))
+    );
+  }, []);
 
   const handleRemixJob = useCallback((job: JobRecord) => {
     setParams({ ...job.params });
@@ -1320,12 +1418,17 @@ export default function App() {
     <div className="min-h-screen bg-[#0B0D10] text-[#F1F3F7] flex flex-col">
       <TopBar
         activeTab={activeTab}
-        onTabChange={setActiveTab}
+        onTabChange={(tab) => {
+          setActiveTab(tab);
+          if (tab === 'library') {
+            refreshServerVideos();
+          }
+        }}
         connection={connection}
         isRunning={serverActive}
         queueCount={queuedJobs.length}
         charactersCount={characters.length}
-        libraryCount={jobs.length}
+        libraryCount={serverVideos.length > 0 ? serverVideos.length : jobs.length}
         onOpenEndpointModal={() => setEndpointModalOpen(true)}
       />
 
@@ -1388,6 +1491,7 @@ export default function App() {
                 onRunQueuedNow={handleRunQueuedJob}
                 onClearQueue={handleClearQueue}
                 onSnapshotStartFrame={handleSnapshotStartFrame}
+                onPullToServerFolder={pullCompletedVideoToServer}
               />
             </div>
           </div>
@@ -1423,6 +1527,7 @@ export default function App() {
             onRunQueuedNow={handleRunQueuedJob}
             onClearQueue={handleClearQueue}
             onSnapshotStartFrame={handleSnapshotStartFrame}
+            onPullToServerFolder={pullCompletedVideoToServer}
           />
         )}
 
@@ -1446,6 +1551,14 @@ export default function App() {
         {activeTab === 'library' && (
           <LibraryView
             jobs={jobs}
+            serverVideos={serverVideos}
+            serverVideosLoading={serverVideosLoading}
+            serverVideosError={serverVideosError}
+            onRefreshServerVideos={refreshServerVideos}
+            onDeleteServerVideo={handleDeleteServerVideo}
+            onServerThumbnailSaved={handleServerThumbnailSaved}
+            onWatchServerVideo={handleWatchServerVideo}
+            onSnapshotStartFrame={handleSnapshotStartFrame}
             onWatch={handleWatchJob}
             onRemix={handleRemixJob}
             onDelete={handleDeleteJob}

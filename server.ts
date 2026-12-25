@@ -1,5 +1,7 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +16,12 @@ const FETCH_TIMEOUT_MS = 15000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 30 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_PULL_VIDEO_BYTES = 250 * 1024 * 1024;
+const MAX_THUMB_BYTES = 4 * 1024 * 1024;
+
+const VIDEOS_DIR = path.resolve(__dirname, 'videos');
+const THUMBS_DIR = path.join(VIDEOS_DIR, 'thumbs');
+const META_DIR = path.join(VIDEOS_DIR, 'meta');
 
 const IMAGE_EXT_MIME: Record<string, string> = {
   '.png': 'image/png',
@@ -208,9 +216,322 @@ async function readBodyWithLimit(response: Response, maxBytes: number): Promise<
   return Buffer.concat(chunks, total);
 }
 
+function isAllowedVideoName(name: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\.(mp4|webm|mov)$/i.test(name);
+}
+
+function sanitizeVideoFilename(rawName: string, fallbackExt: string): string {
+  const base = path.basename(rawName.split('?')[0] || '');
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  const ext = path.extname(cleaned).toLowerCase();
+  if (ext === '.mp4' || ext === '.webm' || ext === '.mov') {
+    return cleaned.slice(0, 80);
+  }
+  const stem = cleaned.replace(/\.[^.]*$/, '') || `h3-video-${Date.now()}`;
+  return `${stem.slice(0, 72)}${fallbackExt}`;
+}
+
+async function ensureVideoDirs(): Promise<void> {
+  await fs.mkdir(VIDEOS_DIR, { recursive: true });
+  await fs.mkdir(THUMBS_DIR, { recursive: true });
+  await fs.mkdir(META_DIR, { recursive: true });
+}
+
+function videoStem(name: string): string {
+  return name.replace(/\.[^.]+$/, '');
+}
+
+async function findThumbFile(videoName: string): Promise<string | null> {
+  const stem = videoStem(videoName);
+  for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
+    const candidate = `${stem}.${ext}`;
+    try {
+      const stat = await fs.stat(path.join(THUMBS_DIR, candidate));
+      if (stat.isFile()) return candidate;
+    } catch {
+      // missing
+    }
+  }
+  return null;
+}
+
+interface VideoSidecarMeta {
+  prompt?: string;
+  sourceUrl?: string;
+  createdAt?: string;
+}
+
+async function readVideoMeta(videoName: string): Promise<VideoSidecarMeta> {
+  const metaPath = path.join(META_DIR, `${videoStem(videoName)}.json`);
+  try {
+    const raw = await fs.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as VideoSidecarMeta) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeVideoMeta(videoName: string, meta: VideoSidecarMeta): Promise<void> {
+  const metaPath = path.join(META_DIR, `${videoStem(videoName)}.json`);
+  await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+}
+
+async function saveThumbDataUrl(videoName: string, dataUrl: string): Promise<string | null> {
+  const match = dataUrl.trim().match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+  const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (buf.length === 0 || buf.length > MAX_THUMB_BYTES) return null;
+
+  const stem = videoStem(videoName);
+  for (const oldExt of ['jpg', 'jpeg', 'png', 'webp']) {
+    await fs.unlink(path.join(THUMBS_DIR, `${stem}.${oldExt}`)).catch(() => {});
+  }
+  const thumbName = `${stem}.${ext}`;
+  const thumbPath = path.resolve(THUMBS_DIR, thumbName);
+  if (!thumbPath.startsWith(THUMBS_DIR + path.sep)) return null;
+  await fs.writeFile(thumbPath, buf);
+  return thumbName;
+}
+
+async function buildVideoRecord(name: string) {
+  const filePath = path.join(VIDEOS_DIR, name);
+  const [stat, meta, thumbName] = await Promise.all([
+    fs.stat(filePath),
+    readVideoMeta(name),
+    findThumbFile(name),
+  ]);
+  return {
+    name,
+    url: `/videos/${encodeURIComponent(name)}`,
+    thumbnailUrl: thumbName ? `/videos/thumbs/${encodeURIComponent(thumbName)}` : null,
+    size: stat.size,
+    modifiedAt: stat.mtime.toISOString(),
+    prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
+    sourceUrl: typeof meta.sourceUrl === 'string' ? meta.sourceUrl : '',
+  };
+}
+
+async function listVideoRecords() {
+  await ensureVideoDirs();
+  const entries = await fs.readdir(VIDEOS_DIR, { withFileTypes: true });
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !isAllowedVideoName(entry.name)) continue;
+    records.push(await buildVideoRecord(entry.name));
+  }
+  records.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+  return records;
+}
+
+async function fetchPublicRemoteUrl(
+  rawUrl: string,
+  acceptHeader: string,
+  timeoutMs: number
+): Promise<{ response: Response; finalUrl: URL }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let currentUrl = await assertPublicHttpUrl(rawUrl);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const resp = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: acceptHeader,
+          'User-Agent': 'H3-Studio-MediaFetcher/1.0',
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location || hop === MAX_REDIRECTS) {
+          throw new Error('Too many redirects while fetching media URL.');
+        }
+        const nextUrl = new URL(location, currentUrl).toString();
+        currentUrl = await assertPublicHttpUrl(nextUrl);
+        continue;
+      }
+      return { response: resp, finalUrl: currentUrl };
+    }
+    throw new Error('Failed to resolve remote URL.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatBytesHuman(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderVideosGalleryHtml(
+  videos: Array<{
+    name: string;
+    url: string;
+    thumbnailUrl: string | null;
+    size: number;
+    modifiedAt: string;
+    prompt: string;
+  }>,
+  origin: string
+): string {
+  const cards = videos
+    .map((v) => {
+      const fullUrl = `${origin}${v.url}`;
+      const thumbHtml = v.thumbnailUrl
+        ? `<img src="${escapeHtml(v.thumbnailUrl)}" alt="${escapeHtml(v.name)}" loading="lazy" />`
+        : `<video src="${escapeHtml(v.url)}#t=0.2" muted playsinline preload="metadata" class="js-auto-thumb" data-video-name="${escapeHtml(v.name)}"></video>`;
+      const promptHtml = v.prompt ? `<p class="prompt">${escapeHtml(v.prompt)}</p>` : '';
+      const dateStr = v.modifiedAt.slice(0, 16).replace('T', ' ');
+      return `<article class="card" data-search="${escapeHtml((v.name + ' ' + v.prompt).toLowerCase())}">
+        <div>
+          <div class="thumb-box js-play" data-url="${escapeHtml(v.url)}" data-name="${escapeHtml(v.name)}">
+            ${thumbHtml}
+            <span class="play-badge">Play</span>
+          </div>
+          <div class="body">
+            <p class="name" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</p>
+            ${promptHtml}
+            <p class="meta">${escapeHtml(formatBytesHuman(v.size))} · ${escapeHtml(dateStr)}</p>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm btn-accent js-copy" data-url="${escapeHtml(fullUrl)}">Copy URL</button>
+          <a class="btn btn-sm" href="${escapeHtml(v.url)}" download="${escapeHtml(v.name)}">Download</a>
+        </div>
+      </article>`;
+    })
+    .join('\n');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Videos Archive — H3 Studio</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0B0D10; color: #F1F3F7; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .wrap { max-width: 1400px; margin: 0 auto; padding: 24px 20px 56px; }
+    .header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid #222732; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -0.02em; }
+    .sub { margin: 6px 0 0; font-size: 13px; color: #9BA3B4; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .search { height: 36px; width: 260px; max-width: 100%; border-radius: 6px; border: 1px solid #313847; background: #12151B; color: #F1F3F7; padding: 0 12px; font-size: 13px; }
+    .search:focus { outline: none; border-color: #E59F3D; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 13px; border-radius: 6px; border: 1px solid #313847; background: #12151B; color: #F1F3F7; font-size: 12px; font-weight: 600; text-decoration: none; cursor: pointer; white-space: nowrap; }
+    .btn:hover { border-color: #475066; background: #171B23; }
+    .btn-accent { background: #E59F3D; border-color: #E59F3D; color: #0B0D10; }
+    .btn-accent:hover { background: #F0AF52; border-color: #F0AF52; }
+    .btn-sm { height: 32px; padding: 0 10px; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+    .card { display: flex; flex-direction: column; justify-content: space-between; border: 1px solid #222732; background: #12151B; border-radius: 8px; overflow: hidden; }
+    .thumb-box { position: relative; aspect-ratio: 16 / 9; background: #07080A; border-bottom: 1px solid #222732; overflow: hidden; cursor: pointer; }
+    .thumb-box img, .thumb-box video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .play-badge { position: absolute; right: 10px; bottom: 10px; background: rgba(11,13,16,0.85); border: 1px solid #313847; color: #F1F3F7; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: 600; }
+    .body { padding: 14px; }
+    .name { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .prompt { margin: 6px 0 0; font-size: 12px; line-height: 1.45; color: #9BA3B4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .meta { margin: 8px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #6E7789; }
+    .actions { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid #222732; background: #0E1116; }
+    .empty { border: 1px solid #222732; background: #12151B; border-radius: 8px; padding: 56px 24px; text-align: center; color: #9BA3B4; }
+    .modal { position: fixed; inset: 0; background: rgba(7,8,10,0.85); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
+    .modal.open { display: flex; }
+    .modal-inner { width: 100%; max-width: 920px; background: #12151B; border: 1px solid #313847; border-radius: 8px; overflow: hidden; }
+    .modal-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #222732; }
+    .modal video { width: 100%; max-height: 72vh; background: #000; display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>Server Videos Folder</h1>
+        <p class="sub">${videos.length} saved video${videos.length === 1 ? '' : 's'} in <code>/videos</code></p>
+      </div>
+      <div class="toolbar">
+        <input id="filterInput" class="search" type="search" placeholder="Filter by filename or prompt..." />
+        <a class="btn" href="/">Open H3 Studio</a>
+      </div>
+    </div>
+    ${videos.length === 0 ? '<div class="empty"><p>No videos have been pulled into <code>/videos</code> yet.</p></div>' : `<div id="videoGrid" class="grid">${cards}</div>`}
+  </div>
+  <div id="playerModal" class="modal" role="dialog" aria-modal="true">
+    <div class="modal-inner">
+      <div class="modal-top">
+        <span id="modalTitle" class="name"></span>
+        <button id="closeModal" type="button" class="btn btn-sm">Close</button>
+      </div>
+      <video id="modalVideo" controls autoplay playsinline></video>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const filterInput = document.getElementById('filterInput');
+      const cards = Array.from(document.querySelectorAll('#videoGrid .card'));
+      if (filterInput) {
+        filterInput.addEventListener('input', function () {
+          const q = filterInput.value.trim().toLowerCase();
+          cards.forEach(function (card) {
+            const hay = card.getAttribute('data-search') || '';
+            card.style.display = !q || hay.includes(q) ? '' : 'none';
+          });
+        });
+      }
+      document.querySelectorAll('.js-copy').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          const url = btn.getAttribute('data-url') || '';
+          try {
+            await navigator.clipboard.writeText(url);
+            const orig = btn.textContent;
+            btn.textContent = 'Copied!';
+            setTimeout(function () { btn.textContent = orig; }, 1600);
+          } catch (e) {}
+        });
+      });
+      const modal = document.getElementById('playerModal');
+      const modalVideo = document.getElementById('modalVideo');
+      const modalTitle = document.getElementById('modalTitle');
+      const closeModal = document.getElementById('closeModal');
+      function hideModal() {
+        modal.classList.remove('open');
+        modalVideo.pause();
+        modalVideo.removeAttribute('src');
+        modalVideo.load();
+      }
+      document.querySelectorAll('.js-play').forEach(function (box) {
+        box.addEventListener('click', function () {
+          modalTitle.textContent = box.getAttribute('data-name') || '';
+          modalVideo.src = box.getAttribute('data-url') || '';
+          modal.classList.add('open');
+        });
+      });
+      closeModal.addEventListener('click', hideModal);
+      modal.addEventListener('click', function (e) { if (e.target === modal) hideModal(); });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 async function startServer() {
+  await ensureVideoDirs();
   const app = express();
-  app.use(express.json({ limit: '64kb' }));
+  app.use('/api/fetch-media', express.json({ limit: '64kb' }));
+  app.use('/api/videos', express.json({ limit: '6mb' }));
 
   app.post('/api/fetch-media', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
@@ -329,6 +650,185 @@ async function startServer() {
       clearTimeout(timer);
     }
   });
+
+  app.get('/api/videos', async (_req, res) => {
+    try {
+      const videos = await listVideoRecords();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ videos });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to list videos.' });
+    }
+  });
+
+  app.post('/api/videos/pull', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2000) : '';
+    const preferredName = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+    const thumbDataUrl = typeof req.body?.thumbnailDataUrl === 'string' ? req.body.thumbnailDataUrl : '';
+
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing video url.' });
+      return;
+    }
+
+    try {
+      await ensureVideoDirs();
+      const existing = await listVideoRecords();
+      const dup = existing.find((v) => v.sourceUrl === rawUrl);
+      if (dup) {
+        if (thumbDataUrl) {
+          await saveThumbDataUrl(dup.name, thumbDataUrl);
+        }
+        res.json({ alreadyExists: true, video: await buildVideoRecord(dup.name) });
+        return;
+      }
+
+      const { response: upstream, finalUrl } = await fetchPublicRemoteUrl(
+        rawUrl,
+        'video/*,*/*;q=0.4',
+        120000
+      );
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Remote server returned HTTP ${upstream.status}.` });
+        return;
+      }
+
+      const body = await readBodyWithLimit(upstream, MAX_PULL_VIDEO_BYTES);
+      if (body.length === 0) {
+        res.status(502).json({ error: 'Remote server returned an empty file.' });
+        return;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || '').split(';')[0]?.trim().toLowerCase() || '';
+      const sniffedMime = sniffVideoMime(body);
+      const validMime =
+        sniffedMime ||
+        (contentType.startsWith('video/') || contentType === 'application/mp4'
+          ? contentType === 'application/mp4'
+            ? 'video/mp4'
+            : contentType
+          : null);
+      if (!validMime) {
+        res.status(415).json({ error: 'URL did not return a valid MP4/WebM/MOV video file.' });
+        return;
+      }
+
+      const fallbackExt =
+        validMime === 'video/webm' ? '.webm' : validMime === 'video/quicktime' ? '.mov' : '.mp4';
+      const disposition = upstream.headers.get('content-disposition') || '';
+      const rawCandidate =
+        preferredName ||
+        extractDispositionFilename(disposition) ||
+        finalUrl.pathname;
+      let safeName = sanitizeVideoFilename(rawCandidate, fallbackExt);
+      if (safeName.startsWith('aiq_video')) {
+        safeName = `h3-${Date.now()}-${crypto.randomBytes(2).toString('hex')}${fallbackExt}`;
+      }
+
+      let finalName = safeName;
+      try {
+        await fs.access(path.join(VIDEOS_DIR, finalName));
+        const ext = path.extname(safeName);
+        const stem = videoStem(safeName).slice(0, 56);
+        finalName = `${stem}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}${ext}`;
+      } catch {
+        // does not exist, safe to use
+      }
+
+      const destPath = path.resolve(VIDEOS_DIR, finalName);
+      if (!destPath.startsWith(VIDEOS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid destination filename.' });
+        return;
+      }
+
+      await fs.writeFile(destPath, body);
+      await writeVideoMeta(finalName, {
+        prompt,
+        sourceUrl: rawUrl,
+        createdAt: new Date().toISOString(),
+      });
+      if (thumbDataUrl) {
+        await saveThumbDataUrl(finalName, thumbDataUrl);
+      }
+
+      res.json({ alreadyExists: false, video: await buildVideoRecord(finalName) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to pull video.' });
+    }
+  });
+
+  app.post('/api/videos/thumbnail', async (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const thumbDataUrl = typeof req.body?.thumbnailDataUrl === 'string' ? req.body.thumbnailDataUrl : '';
+    if (!isAllowedVideoName(name)) {
+      res.status(400).json({ error: 'Invalid video filename.' });
+      return;
+    }
+    const targetPath = path.resolve(VIDEOS_DIR, name);
+    if (!targetPath.startsWith(VIDEOS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid video filename.' });
+      return;
+    }
+    try {
+      await fs.access(targetPath);
+      const saved = await saveThumbDataUrl(name, thumbDataUrl);
+      if (!saved) {
+        res.status(400).json({ error: 'Invalid thumbnail payload.' });
+        return;
+      }
+      res.json({ thumbnailUrl: `/videos/thumbs/${encodeURIComponent(saved)}` });
+    } catch {
+      res.status(404).json({ error: 'Video not found.' });
+    }
+  });
+
+  app.delete('/api/videos/:name', async (req, res) => {
+    const name = path.basename(req.params.name || '');
+    if (!isAllowedVideoName(name)) {
+      res.status(400).json({ error: 'Invalid video filename.' });
+      return;
+    }
+    const targetPath = path.resolve(VIDEOS_DIR, name);
+    if (!targetPath.startsWith(VIDEOS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid video path.' });
+      return;
+    }
+    try {
+      await fs.unlink(targetPath);
+      const stem = videoStem(name);
+      for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
+        await fs.unlink(path.join(THUMBS_DIR, `${stem}.${ext}`)).catch(() => {});
+      }
+      await fs.unlink(path.join(META_DIR, `${stem}.json`)).catch(() => {});
+      res.json({ deleted: name });
+    } catch {
+      res.status(404).json({ error: 'Video not found.' });
+    }
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.get(['/videos', '/videos/'], async (req, res) => {
+    try {
+      const videos = await listVideoRecords();
+      const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+      const host = req.get('x-forwarded-host') || req.get('host') || `localhost:${PORT}`;
+      const origin = `${proto}://${host}`;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(renderVideosGalleryHtml(videos, origin));
+    } catch (err) {
+      res.status(500).send(err instanceof Error ? err.message : 'Unable to browse videos.');
+    }
+  });
+
+  app.use('/videos/meta', (_req, res) => {
+    res.status(403).json({ error: 'Access denied.' });
+  });
+  app.use('/videos', express.static(VIDEOS_DIR, { fallthrough: false }));
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

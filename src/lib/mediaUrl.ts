@@ -1,4 +1,5 @@
 import type { LocalMediaFile } from '../types';
+import { getFetchMediaEndpoint } from './serverVideos';
 
 const MAX_CLIENT_BYTES = 30 * 1024 * 1024;
 
@@ -140,7 +141,8 @@ export async function fetchMediaFromUrl(rawUrl: string, kind: 'image' | 'audio')
 
   // Primary: server-side proxy route so external hosts without CORS headers work reliably
   try {
-    const res = await fetch('/api/fetch-media', {
+    const proxyEndpoint = await getFetchMediaEndpoint();
+    const res = await fetch(proxyEndpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: cleanUrl, kind }),

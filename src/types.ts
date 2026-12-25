@@ -92,6 +92,16 @@ export interface StatusLogEntry {
   message: string;
 }
 
+export interface ServerVideoRecord {
+  name: string;
+  url: string;
+  thumbnailUrl: string | null;
+  size: number;
+  modifiedAt: string;
+  prompt: string;
+  sourceUrl: string;
+}
+
 export interface JobRecord {
   id: string;
   createdAt: string;
@@ -102,6 +112,8 @@ export interface JobRecord {
   endpointUrl: string;
   videoUrl: string | null;
   videoPath: string | null;
+  serverVideoUrl?: string | null;
+  thumbnailUrl?: string | null;
   params: GenerationParams;
   hasStartFrame: boolean;
   hasEndFrame: boolean;
