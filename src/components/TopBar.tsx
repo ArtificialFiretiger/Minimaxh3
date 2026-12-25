@@ -8,6 +8,7 @@ interface TopBarProps {
   isRunning: boolean;
   queueCount: number;
   charactersCount: number;
+  setsCount: number;
   libraryCount: number;
   onOpenEndpointModal: () => void;
 }
@@ -16,6 +17,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'compose', label: 'Compose' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'characters', label: 'Characters' },
+  { id: 'sets', label: 'Sets' },
   { id: 'library', label: 'Library' },
   { id: 'schema', label: 'API Schema' },
 ];
@@ -27,6 +29,7 @@ export function TopBar({
   isRunning,
   queueCount,
   charactersCount,
+  setsCount,
   libraryCount,
   onOpenEndpointModal,
 }: TopBarProps) {
@@ -52,13 +55,16 @@ export function TopBar({
             const showCount =
               (item.id === 'library' && libraryCount > 0) ||
               (item.id === 'characters' && charactersCount > 0) ||
+              (item.id === 'sets' && setsCount > 0) ||
               (item.id === 'monitor' && queueCount > 0);
             const countVal =
               item.id === 'monitor'
                 ? queueCount
                 : item.id === 'characters'
                   ? charactersCount
-                  : libraryCount;
+                  : item.id === 'sets'
+                    ? setsCount
+                    : libraryCount;
             return (
               <button
                 key={item.id}

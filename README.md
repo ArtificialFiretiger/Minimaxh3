@@ -7,6 +7,7 @@ Web studio for composing, queuing, monitoring, and archiving **MiniMax H3** vide
 - **Structured H3 Prompt Builder** (`src/lib/h3PromptBuilder.ts`): Auto-builds full MiniMax H3 prompts client-side (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with frame anchors (`<Picture N>`), character tags (`<Subject N>`), voice bindings (`<Audio N>`), and verbatim dialogue tags (`<d>[Language] ...</d>`).
 - **Dialogue Editor & Camera/Action Presets**: Multi-speaker dialogue editor with delivery cues and strict verbatim bounds to prevent unscripted speech, plus 20 one-click camera movement and physical action prompt snippets.
 - **Character Library**: Save reusable character profiles (portrait image + optional reference voice clip) on the server (`/characters`), then attach paired `Ref N + Voice N` slots in one click.
+- **Sets Library**: Save reusable set and location images on the server (`/sets`, `.h3set.json` export/import bundles), and click any set thumbnail or button in the **Sets** tab or Compose Keyframes bar to populate the **First Frame** (`startFrame`).
 - **Dual API Endpoints**:
   - **Gradio / Kaggle H3**: Connects directly to a Cloudflare-tunneled `run_h3.py` Gradio server with live `/aiq_progress` polling, LoRA metadata lookups, and stop/resume support.
   - **Pruna AI (`api.pruna.ai`)**: Server-proxied integration supporting `p-video-2-pro`, `p-video-2-pro-reference`, and `p-video-2` with automatic model switching whenever reference images or voices are attached.
@@ -39,6 +40,7 @@ The `public/api/` directory provides drop-in PHP equivalents for shared hosting 
 
 - `public/api/pruna.php` — Proxy for Pruna AI health checks, `/v1/files` uploads, `/v1/predictions`, status polling, and authenticated video delivery streaming.
 - `public/api/characters.php` — Server-side character asset and metadata storage.
+- `public/api/sets.php` — Server-side set/location image and metadata storage.
 - `public/api/videos.php` — Server-side `/videos` archive listing, saving, and Pruna/remote video pulling.
 - `public/api/fetch-media.php` — Server-side media URL fetcher with SSRF checks.
 
@@ -73,13 +75,15 @@ memory_limit = 256M
 ├── src/
 │   ├── App.tsx                # Workspace state, polling, queue, endpoint routing
 │   ├── types.ts               # Shared TypeScript interfaces
-│   ├── components/            # Composer, Monitor, Characters, Library, Schema, Endpoint modal
+│   ├── components/            # Composer, Monitor, Characters, Sets, Library, Schema, Endpoint modal
 │   └── lib/
 │       ├── h3PromptBuilder.ts # Client-side H3 prompt & dialogue builder
 │       ├── prunaClient.ts     # Pruna AI upload, H3 prompt enforcement, payload mapping
 │       ├── gradioClient.ts    # Gradio / run_h3.py API client
 │       ├── characterStore.ts  # Server-synced character profiles
+│       ├── setStore.ts        # Server-synced set/location images
 │       └── serverVideos.ts    # /videos archive client
 ├── characters/                # Stored character metadata & media assets
+├── sets/                      # Stored set metadata & image assets
 └── videos/                    # Archived MP4s, thumbnails, and metadata
 ```

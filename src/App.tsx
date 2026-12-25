@@ -18,6 +18,7 @@ import type {
   LocalMediaFile,
   PrunaModelChoice,
   ServerVideoRecord,
+  SetProfile,
   StatusLogEntry,
 } from './types';
 import {
@@ -33,6 +34,11 @@ import {
   loadAndSyncCharacters,
   saveCharacterToServer,
 } from './lib/characterStore';
+import {
+  deleteSetFromServer,
+  loadAndSyncSets,
+  saveSetToServer,
+} from './lib/setStore';
 import {
   deleteServerVideo,
   isAlreadyServerVideoUrl,
@@ -62,6 +68,7 @@ import { TopBar } from './components/TopBar';
 import { ComposerPanel } from './components/ComposerPanel';
 import { MonitorPanel } from './components/MonitorPanel';
 import { CharactersView } from './components/CharactersView';
+import { SetsView } from './components/SetsView';
 import { LibraryView } from './components/LibraryView';
 import { SchemaView } from './components/SchemaView';
 import { EndpointModal } from './components/EndpointModal';
@@ -242,7 +249,11 @@ export default function App() {
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
   const [charactersLoading, setCharactersLoading] = useState<boolean>(false);
   const [charactersError, setCharactersError] = useState<string | null>(null);
+  const [sets, setSets] = useState<SetProfile[]>([]);
+  const [setsLoading, setSetsLoading] = useState<boolean>(false);
+  const [setsError, setSetsError] = useState<string | null>(null);
   const [startFrameToken, setStartFrameToken] = useState<number>(0);
+  const [startFrameNotice, setStartFrameNotice] = useState<string | null>(null);
   const [serverVideos, setServerVideos] = useState<ServerVideoRecord[]>([]);
   const [serverVideosLoading, setServerVideosLoading] = useState<boolean>(false);
   const [serverVideosError, setServerVideosError] = useState<string | null>(null);
@@ -432,6 +443,26 @@ export default function App() {
       }
     } finally {
       setCharactersLoading(false);
+    }
+  }, [appendLog]);
+
+  const refreshSets = useCallback(async () => {
+    setSetsLoading(true);
+    setSetsError(null);
+    try {
+      const result = await loadAndSyncSets();
+      setSets(result.sets);
+      if (result.error) {
+        setSetsError(result.error);
+      }
+      if (result.migratedCount > 0) {
+        appendLog(
+          'system',
+          `Migrated ${result.migratedCount} local set${result.migratedCount === 1 ? '' : 's'} to server.`
+        );
+      }
+    } finally {
+      setSetsLoading(false);
     }
   }, [appendLog]);
 
@@ -943,11 +974,12 @@ export default function App() {
     runPollRef.current = runPoll;
   }, [runPoll]);
 
-  // Load saved Character Library profiles & server /videos archive on mount
+  // Load saved Character & Sets libraries and server /videos archive on mount
   useEffect(() => {
     refreshCharacters();
+    refreshSets();
     refreshServerVideos();
-  }, [refreshCharacters, refreshServerVideos]);
+  }, [refreshCharacters, refreshSets, refreshServerVideos]);
 
   // Check endpoint connectivity, reconcile stale local jobs, and sync server state on mount
   useEffect(() => {
@@ -1593,12 +1625,69 @@ export default function App() {
     [media.references, media.voices, params.referenceLabels]
   );
 
+  const handleSaveSet = useCallback(async (profile: SetProfile) => {
+    const saved = await saveSetToServer(profile);
+    setSetsError(null);
+    setSets((prev) => {
+      const exists = prev.some((s) => s.id === saved.id);
+      const next = exists
+        ? prev.map((s) => (s.id === saved.id ? saved : s))
+        : [saved, ...prev];
+      return next.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    });
+  }, []);
+
+  const handleImportSets = useCallback(async (profiles: SetProfile[]) => {
+    if (profiles.length === 0) return;
+    const savedProfiles: SetProfile[] = [];
+    for (const p of profiles) {
+      savedProfiles.push(await saveSetToServer(p));
+    }
+    setSetsError(null);
+    setSets((prev) => {
+      const byId = new Map(prev.map((s) => [s.id, s]));
+      for (const p of savedProfiles) {
+        byId.set(p.id, p);
+      }
+      return Array.from(byId.values()).sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    });
+  }, []);
+
+  const handleDeleteSet = useCallback(async (id: string) => {
+    await deleteSetFromServer(id);
+    setSetsError(null);
+    setSets((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
+  const handleApplySet = useCallback(
+    (setItem: SetProfile): { ok: boolean; message: string } => {
+      if (!setItem.image) {
+        return { ok: false, message: `${setItem.name} has no image attached.` };
+      }
+      setMedia((prev) => ({
+        ...prev,
+        startFrame: cloneLocalMedia(setItem.image)!,
+      }));
+      const msg = `Loaded set "${setItem.name}" into First Frame.`;
+      setStartFrameNotice(msg);
+      setStartFrameToken((n) => n + 1);
+      appendLog('system', msg);
+      return { ok: true, message: msg };
+    },
+    [appendLog]
+  );
+
   const handleSnapshotStartFrame = useCallback(
     (capturedMedia: LocalMediaFile, info: string) => {
       setMedia((prev) => ({
         ...prev,
         startFrame: capturedMedia,
       }));
+      setStartFrameNotice('Captured video frame loaded into Start frame.');
       setStartFrameToken((n) => n + 1);
       appendLog('system', info);
       if (activeTab === 'monitor') {
@@ -1895,6 +1984,7 @@ export default function App() {
         isRunning={serverActive}
         queueCount={queuedJobs.length}
         charactersCount={characters.length}
+        setsCount={sets.length}
         libraryCount={serverVideos.length > 0 ? serverVideos.length : jobs.length}
         onOpenEndpointModal={() => setEndpointModalOpen(true)}
       />
@@ -1914,13 +2004,17 @@ export default function App() {
                 queueCount={queuedJobs.length}
                 queueNotice={queueNotice}
                 characters={characters}
+                sets={sets}
                 startFrameToken={startFrameToken}
+                startFrameNotice={startFrameNotice}
                 latestVideoUrl={videoUrl}
                 onParamsChange={handleParamsChange}
                 onMediaChange={handleMediaChange}
                 onApplyExample={handleApplyExample}
                 onApplyCharacter={handleApplyCharacter}
                 onOpenCharacters={() => setActiveTab('characters')}
+                onApplySet={handleApplySet}
+                onOpenSets={() => setActiveTab('sets')}
                 onReset={handleReset}
                 onSubmit={handleSubmit}
                 onEnqueue={enqueueCurrent}
@@ -2015,6 +2109,26 @@ export default function App() {
             onDeleteCharacter={handleDeleteCharacter}
             onApplyCharacter={(char) => {
               const res = handleApplyCharacter(char);
+              if (res.ok) {
+                setActiveTab('compose');
+              }
+              return res;
+            }}
+            onGoToCompose={() => setActiveTab('compose')}
+          />
+        )}
+
+        {activeTab === 'sets' && (
+          <SetsView
+            sets={sets}
+            setsLoading={setsLoading}
+            setsError={setsError}
+            onRefreshSets={refreshSets}
+            onSaveSet={handleSaveSet}
+            onImportSets={handleImportSets}
+            onDeleteSet={handleDeleteSet}
+            onApplySet={(setItem) => {
+              const res = handleApplySet(setItem);
               if (res.ok) {
                 setActiveTab('compose');
               }

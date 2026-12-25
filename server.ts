@@ -30,6 +30,10 @@ const CHARACTERS_DIR = path.resolve(__dirname, 'characters');
 const CHARACTERS_ASSETS_DIR = path.join(CHARACTERS_DIR, 'assets');
 const CHARACTERS_META_DIR = path.join(CHARACTERS_DIR, 'meta');
 
+const SETS_DIR = path.resolve(__dirname, 'sets');
+const SETS_ASSETS_DIR = path.join(SETS_DIR, 'assets');
+const SETS_META_DIR = path.join(SETS_DIR, 'meta');
+
 const IMAGE_EXT_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -637,6 +641,105 @@ async function listServerCharacters() {
   return records;
 }
 
+interface StoredSetMeta {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  image: StoredCharacterAssetMeta | null;
+}
+
+async function ensureSetDirs(): Promise<void> {
+  await fs.mkdir(SETS_DIR, { recursive: true });
+  await fs.mkdir(SETS_ASSETS_DIR, { recursive: true });
+  await fs.mkdir(SETS_META_DIR, { recursive: true });
+}
+
+async function unlinkConfinedSetAsset(assetFile: string | null | undefined): Promise<void> {
+  if (!assetFile || !isAllowedCharacterAssetName(assetFile)) return;
+  const resolved = path.resolve(SETS_ASSETS_DIR, assetFile);
+  if (!resolved.startsWith(SETS_ASSETS_DIR + path.sep)) return;
+  await fs.unlink(resolved).catch(() => {});
+}
+
+async function writeSetAssetFile(
+  id: string,
+  decoded: { bytes: Buffer; ext: string }
+): Promise<string> {
+  const rand = crypto.randomBytes(4).toString('hex');
+  const filename = `${id}-image-${rand}.${decoded.ext}`;
+  const destPath = path.resolve(SETS_ASSETS_DIR, filename);
+  if (!destPath.startsWith(SETS_ASSETS_DIR + path.sep)) {
+    throw new Error('Invalid set asset path.');
+  }
+  const tmpPath = path.resolve(SETS_ASSETS_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+  await fs.writeFile(tmpPath, decoded.bytes);
+  try {
+    await fs.rename(tmpPath, destPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  return filename;
+}
+
+async function readSetMeta(id: string): Promise<StoredSetMeta | null> {
+  if (!isValidCharacterId(id)) return null;
+  const metaPath = path.resolve(SETS_META_DIR, `${id}.json`);
+  if (!metaPath.startsWith(SETS_META_DIR + path.sep)) return null;
+  try {
+    const raw = await fs.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as StoredSetMeta) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function formatSetResponse(meta: StoredSetMeta) {
+  let imageOut: { url: string; name: string; type: string; size: number } | null = null;
+  if (meta.image && isAllowedCharacterAssetName(meta.image.file)) {
+    try {
+      const stat = await fs.stat(path.join(SETS_ASSETS_DIR, meta.image.file));
+      if (stat.isFile()) {
+        imageOut = {
+          url: `/sets/assets/${encodeURIComponent(meta.image.file)}`,
+          name: meta.image.name || meta.image.file,
+          type: meta.image.type || 'image/png',
+          size: meta.image.size || stat.size,
+        };
+      }
+    } catch {
+      // missing asset
+    }
+  }
+
+  return {
+    id: meta.id,
+    name: meta.name,
+    description: meta.description || '',
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+    image: imageOut,
+  };
+}
+
+async function listServerSets() {
+  await ensureSetDirs();
+  const entries = await fs.readdir(SETS_META_DIR, { withFileTypes: true });
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const id = entry.name.slice(0, -5);
+    const meta = await readSetMeta(id);
+    if (!meta || !isValidCharacterId(meta.id)) continue;
+    records.push(await formatSetResponse(meta));
+  }
+  records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return records;
+}
+
 const PRUNA_BASE_URL = 'https://api.pruna.ai';
 const ALLOWED_PRUNA_MODELS = new Set([
   'p-video-2-pro',
@@ -942,10 +1045,12 @@ function renderVideosGalleryHtml(
 async function startServer() {
   await ensureVideoDirs();
   await ensureCharacterDirs();
+  await ensureSetDirs();
   const app = express();
   app.use('/api/fetch-media', express.json({ limit: '64kb' }));
   app.use('/api/videos', express.json({ limit: '6mb' }));
   app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '70mb' }));
+  app.use(['/api/sets', '/h3minimax/api/sets'], express.json({ limit: '40mb' }));
   app.use(['/api/pruna', '/h3minimax/api/pruna'], express.json({ limit: '65mb' }));
 
   app.post('/api/fetch-media', async (req, res) => {
@@ -1376,6 +1481,146 @@ async function startServer() {
       unlinkConfinedCharacterAsset(existing.image?.file),
       unlinkConfinedCharacterAsset(existing.audio?.file),
       fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
+    ]);
+    res.json({ deleted: id });
+  });
+
+  app.get(['/api/sets', '/h3minimax/api/sets'], async (_req, res) => {
+    try {
+      const sets = await listServerSets();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ sets });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to list sets.' });
+    }
+  });
+
+  app.post(['/api/sets', '/h3minimax/api/sets'], async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : null;
+    if (!body) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+
+    if (action === 'delete') {
+      if (!isValidCharacterId(id)) {
+        res.status(400).json({ error: 'Invalid set ID.' });
+        return;
+      }
+      const existing = await readSetMeta(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Set not found.' });
+        return;
+      }
+      await Promise.all([
+        unlinkConfinedSetAsset(existing.image?.file),
+        fs.unlink(path.join(SETS_META_DIR, `${id}.json`)).catch(() => {}),
+      ]);
+      res.json({ deleted: id });
+      return;
+    }
+
+    if (!isValidCharacterId(id)) {
+      res.status(400).json({ error: 'Invalid set ID.' });
+      return;
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+    if (!name) {
+      res.status(400).json({ error: 'Set name is required.' });
+      return;
+    }
+
+    const description =
+      typeof body.description === 'string' ? body.description.trim().slice(0, 400) : '';
+
+    await ensureSetDirs();
+    const existing = await readSetMeta(id);
+    const now = new Date().toISOString();
+    const rawCreated = typeof body.createdAt === 'string' ? body.createdAt : '';
+    const createdAt =
+      existing?.createdAt ||
+      (rawCreated && !Number.isNaN(Date.parse(rawCreated)) ? rawCreated : now);
+
+    const keepImage = Boolean(body.keepImage);
+    let newImageMeta: StoredCharacterAssetMeta | null = null;
+    const createdFiles: string[] = [];
+    const filesToDeleteAfter: string[] = [];
+
+    try {
+      if (body.image && typeof body.image === 'object' && body.image.dataUrl) {
+        const decoded = decodeCharacterImageDataUrl(body.image);
+        const savedFile = await writeSetAssetFile(id, decoded);
+        createdFiles.push(savedFile);
+        newImageMeta = {
+          file: savedFile,
+          name: decoded.name,
+          type: decoded.mime,
+          size: decoded.size,
+        };
+        if (existing?.image?.file) {
+          filesToDeleteAfter.push(existing.image.file);
+        }
+      } else if (keepImage && existing?.image?.file) {
+        newImageMeta = existing.image;
+      } else if (existing?.image?.file) {
+        filesToDeleteAfter.push(existing.image.file);
+      }
+
+      if (!newImageMeta) {
+        throw new Error('Set must include an image.');
+      }
+
+      const record: StoredSetMeta = {
+        id,
+        name,
+        description,
+        createdAt,
+        updatedAt: now,
+        image: newImageMeta,
+      };
+
+      const metaPath = path.resolve(SETS_META_DIR, `${id}.json`);
+      if (!metaPath.startsWith(SETS_META_DIR + path.sep)) {
+        throw new Error('Invalid set metadata path.');
+      }
+      const tmpMeta = path.resolve(SETS_META_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+      await fs.writeFile(tmpMeta, JSON.stringify(record, null, 2), 'utf8');
+      try {
+        await fs.rename(tmpMeta, metaPath);
+      } catch (err) {
+        await fs.unlink(tmpMeta).catch(() => {});
+        throw err;
+      }
+
+      await Promise.all(filesToDeleteAfter.map((f) => unlinkConfinedSetAsset(f)));
+
+      res.json({ set: await formatSetResponse(record) });
+    } catch (err) {
+      await Promise.all(createdFiles.map((f) => unlinkConfinedSetAsset(f)));
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save set on server.',
+      });
+    }
+  });
+
+  app.delete(['/api/sets/:id', '/h3minimax/api/sets/:id'], async (req, res) => {
+    const id = path.basename(req.params.id || '');
+    if (!isValidCharacterId(id)) {
+      res.status(400).json({ error: 'Invalid set ID.' });
+      return;
+    }
+    const existing = await readSetMeta(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Set not found.' });
+      return;
+    }
+    await Promise.all([
+      unlinkConfinedSetAsset(existing.image?.file),
+      fs.unlink(path.join(SETS_META_DIR, `${id}.json`)).catch(() => {}),
     ]);
     res.json({ deleted: id });
   });
@@ -2056,6 +2301,14 @@ async function startServer() {
   app.use(
     ['/characters/assets', '/h3minimax/characters/assets'],
     express.static(CHARACTERS_ASSETS_DIR, { fallthrough: false })
+  );
+
+  app.use(['/sets/meta', '/h3minimax/sets/meta'], (_req, res) => {
+    res.status(403).json({ error: 'Access denied.' });
+  });
+  app.use(
+    ['/sets/assets', '/h3minimax/sets/assets'],
+    express.static(SETS_ASSETS_DIR, { fallthrough: false })
   );
 
   if (process.env.NODE_ENV !== 'production') {

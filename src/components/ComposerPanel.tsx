@@ -10,6 +10,7 @@ import {
   Copy,
   Dices,
   Film,
+  Layers,
   Link2,
   ListPlus,
   Loader2,
@@ -31,6 +32,7 @@ import type {
   GenerationMedia,
   GenerationParams,
   LocalMediaFile,
+  SetProfile,
 } from '../types';
 import {
   ASPECT_RATIOS,
@@ -70,13 +72,17 @@ interface ComposerPanelProps {
   queueCount: number;
   queueNotice: string | null;
   characters: CharacterProfile[];
+  sets: SetProfile[];
   startFrameToken: number;
+  startFrameNotice?: string | null;
   latestVideoUrl: string | null;
   onParamsChange: (patch: Partial<GenerationParams>) => void;
   onMediaChange: (patch: Partial<GenerationMedia>) => void;
   onApplyExample: (example: ExamplePrompt) => void;
   onApplyCharacter: (character: CharacterProfile) => { ok: boolean; message: string };
   onOpenCharacters: () => void;
+  onApplySet: (setItem: SetProfile) => { ok: boolean; message: string };
+  onOpenSets: () => void;
   onReset: () => void;
   onSubmit: () => void;
   onEnqueue: () => void;
@@ -94,13 +100,17 @@ export function ComposerPanel({
   queueCount,
   queueNotice,
   characters,
+  sets,
   startFrameToken,
+  startFrameNotice = null,
   latestVideoUrl,
   onParamsChange,
   onMediaChange,
   onApplyExample,
   onApplyCharacter,
   onOpenCharacters,
+  onApplySet,
+  onOpenSets,
   onReset,
   onSubmit,
   onEnqueue,
@@ -150,18 +160,21 @@ export function ComposerPanel({
     (params.lora2 !== 'None' ? 1 : 0) +
     (params.customLoraUrl.trim() || media.customLoraFile ? 1 : 0);
 
-  // Auto-open & reveal Keyframes section whenever a video frame is snapshotted into Start frame
+  // Auto-open & reveal Keyframes section whenever a video frame or saved set is loaded into Start frame
   useEffect(() => {
     if (startFrameToken > 0) {
       setFramesOpen(true);
-      setKeyframeFeedback({ ok: true, message: 'Captured video frame loaded into Start frame.' });
+      setKeyframeFeedback({
+        ok: true,
+        message: startFrameNotice || 'Captured video frame loaded into Start frame.',
+      });
       window.requestAnimationFrame(() => {
         keyframesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
       const timer = window.setTimeout(() => setKeyframeFeedback(null), 3500);
       return () => window.clearTimeout(timer);
     }
-  }, [startFrameToken]);
+  }, [startFrameToken, startFrameNotice]);
 
   const handleGrabLastOutputFrame = async () => {
     if (!latestVideoUrl || grabbingLastFrame) return;
@@ -1000,6 +1013,69 @@ export function ComposerPanel({
 
           {framesOpen && (
             <div className="mt-4 space-y-3 pb-2">
+              {/* Sets Library Quick Picker */}
+              <div className="space-y-2.5 rounded-md border border-[#222732] bg-[#0E1116] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Layers className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-[#F1F3F7]">Sets Library</span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
+                      {sets.length}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenSets}
+                    className="flex items-center gap-1 text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    {sets.length > 0 ? 'Manage sets' : 'Add set'}
+                  </button>
+                </div>
+
+                {sets.length === 0 ? (
+                  <p className="text-xs text-[#6E7789]">
+                    Save reusable location and set images in the Sets tab to populate the first
+                    frame in one click.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {sets.map((setItem) => (
+                      <button
+                        key={setItem.id}
+                        type="button"
+                        onClick={() => {
+                          const res = onApplySet(setItem);
+                          setKeyframeFeedback(res);
+                          window.setTimeout(() => setKeyframeFeedback(null), 3200);
+                        }}
+                        title={`Use ${setItem.name} as Start frame`}
+                        className="group flex items-center gap-2 rounded-md border border-[#2C3342] bg-[#12151B] p-1.5 pr-3 text-left transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                      >
+                        <div className="h-8 w-12 shrink-0 overflow-hidden rounded-sm bg-[#07080A] border border-[#222732] flex items-center justify-center">
+                          {setItem.image ? (
+                            <img
+                              src={setItem.image.previewUrl}
+                              alt={setItem.name}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <Layers className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[#F1F3F7] group-hover:text-[#FDE6B8] truncate max-w-[140px]">
+                            {setItem.name}
+                          </p>
+                          <p className="font-mono text-[10px] text-[#6E7789]">First frame</p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <MediaDropzone
                   label="Start frame (optional)"

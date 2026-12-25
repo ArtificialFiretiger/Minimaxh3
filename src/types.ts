@@ -1,4 +1,4 @@
-export type ActiveTab = 'compose' | 'monitor' | 'characters' | 'library' | 'schema';
+export type ActiveTab = 'compose' | 'monitor' | 'characters' | 'sets' | 'library' | 'schema';
 
 export type ApiProvider = 'gradio' | 'pruna';
 
@@ -37,6 +37,15 @@ export interface CharacterProfile {
   updatedAt: string;
   image: LocalMediaFile | null;
   audio: LocalMediaFile | null;
+}
+
+export interface SetProfile {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  image: LocalMediaFile | null;
 }
 
 export interface LoraMeta {
