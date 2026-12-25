@@ -167,7 +167,106 @@ export interface CastSpeakerInfo {
   subjectTag: string;
   label: string;
   hasVoice: boolean;
+  audioNum: number | null;
   previewUrl: string | null;
+}
+
+export interface AudioBindingInfo {
+  audioNum: number;
+  rawVoiceSlot: number;
+  targetSubjectNum: number;
+}
+
+export interface ResolvedCastVoiceBindings {
+  nRefs: number;
+  nVoices: number;
+  audioBindings: AudioBindingInfo[];
+  subjectNumToAudioNum: Map<number, number>;
+  voiceSlotToBinding: Map<number, AudioBindingInfo>;
+}
+
+/**
+ * Matches run_h3.py's runtime compaction:
+ * - Non-empty reference images compact sequentially to <Subject 1..nRefs>.
+ * - Non-empty voices compact sequentially to <Audio 1..nVoices> (audio_guide, audio_guide2, audio_guide3).
+ * - Each voice at raw slot vIdx binds to the <Subject S> at raw reference slot vIdx when present,
+ *   otherwise falls back to the first unvoiced subject so <Audio 1> is never misassigned to a silent character.
+ */
+export function resolveCastAndVoiceBindings(
+  media: Pick<GenerationMedia, 'references' | 'voices'>
+): ResolvedCastVoiceBindings {
+  const activeRefs = media.references
+    .map((item, rawIdx) => ({ item, rawIdx }))
+    .filter((entry): entry is { item: NonNullable<typeof entry.item>; rawIdx: number } =>
+      Boolean(entry.item)
+    );
+
+  const rawRefIdxToSubjectNum = new Map<number, number>();
+  activeRefs.forEach((entry, idx) => {
+    rawRefIdxToSubjectNum.set(entry.rawIdx, idx + 1);
+  });
+
+  const activeVoices = media.voices
+    .map((item, rawIdx) => ({ item, rawIdx }))
+    .filter((entry): entry is { item: NonNullable<typeof entry.item>; rawIdx: number } =>
+      Boolean(entry.item)
+    );
+
+  const nRefs = activeRefs.length;
+  const nVoices = activeVoices.length;
+  const subjectNumToAudioNum = new Map<number, number>();
+  const voiceSlotToBinding = new Map<number, AudioBindingInfo>();
+  const usedSubjects = new Set<number>();
+  const unassignedVoices: Array<{ rawVoiceSlot: number; audioNum: number }> = [];
+
+  // Pass 1: exact slot pairing (Voice N <-> Ref N)
+  activeVoices.forEach((entry, idx) => {
+    const audioNum = idx + 1;
+    const matchedSubject = rawRefIdxToSubjectNum.get(entry.rawIdx);
+    if (matchedSubject !== undefined && !usedSubjects.has(matchedSubject)) {
+      usedSubjects.add(matchedSubject);
+      subjectNumToAudioNum.set(matchedSubject, audioNum);
+      voiceSlotToBinding.set(entry.rawIdx, {
+        audioNum,
+        rawVoiceSlot: entry.rawIdx,
+        targetSubjectNum: matchedSubject,
+      });
+    } else {
+      unassignedVoices.push({ rawVoiceSlot: entry.rawIdx, audioNum });
+    }
+  });
+
+  // Pass 2: fallback for voices whose exact Ref slot is empty
+  for (const pending of unassignedVoices) {
+    let targetSubjectNum = 1;
+    if (nRefs > 0) {
+      const nextFreeSubject = Array.from({ length: nRefs }, (_, i) => i + 1).find(
+        (sNum) => !usedSubjects.has(sNum)
+      );
+      targetSubjectNum = nextFreeSubject ?? Math.min(pending.audioNum, nRefs);
+    }
+    usedSubjects.add(targetSubjectNum);
+    if (!subjectNumToAudioNum.has(targetSubjectNum)) {
+      subjectNumToAudioNum.set(targetSubjectNum, pending.audioNum);
+    }
+    voiceSlotToBinding.set(pending.rawVoiceSlot, {
+      audioNum: pending.audioNum,
+      rawVoiceSlot: pending.rawVoiceSlot,
+      targetSubjectNum,
+    });
+  }
+
+  const audioBindings = Array.from(voiceSlotToBinding.values()).sort(
+    (a, b) => a.audioNum - b.audioNum
+  );
+
+  return {
+    nRefs,
+    nVoices,
+    audioBindings,
+    subjectNumToAudioNum,
+    voiceSlotToBinding,
+  };
 }
 
 export function getCastSpeakers(
@@ -180,31 +279,38 @@ export function getCastSpeakers(
       Boolean(entry.item)
     );
 
-  const activeVoices = media.voices.filter(Boolean);
+  const { nVoices, subjectNumToAudioNum } = resolveCastAndVoiceBindings(media);
   const parsedNames = referenceLabels
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
   if (activeRefs.length === 0) {
+    const audioNum = nVoices > 0 ? 1 : null;
     return [
       {
         speakerIndex: 0,
         subjectTag: 'Subject 1',
         label: 'Main character',
-        hasVoice: activeVoices.length > 0,
+        hasVoice: audioNum !== null,
+        audioNum,
         previewUrl: media.startFrame?.previewUrl ?? null,
       },
     ];
   }
 
-  return activeRefs.map((entry, idx) => ({
-    speakerIndex: idx,
-    subjectTag: `<Subject ${idx + 1}>`,
-    label: parsedNames[idx] || entry.item.name.replace(/\.[^.]+$/, '') || `Reference ${idx + 1}`,
-    hasVoice: idx < activeVoices.length,
-    previewUrl: entry.item.previewUrl,
-  }));
+  return activeRefs.map((entry, idx) => {
+    const subjectNum = idx + 1;
+    const audioNum = subjectNumToAudioNum.get(subjectNum) ?? null;
+    return {
+      speakerIndex: idx,
+      subjectTag: `<Subject ${subjectNum}>`,
+      label: parsedNames[idx] || entry.item.name.replace(/\.[^.]+$/, '') || `Reference ${subjectNum}`,
+      hasVoice: audioNum !== null,
+      audioNum,
+      previewUrl: entry.item.previewUrl,
+    };
+  });
 }
 
 export function getDurationStats(duration: string): {
@@ -285,7 +391,7 @@ function buildDialogueClause(
   legacySpokenLine: string,
   legacyLanguage: string,
   nRefs: number,
-  nVoices: number
+  subjectNumToAudioNum: Map<number, number>
 ): { clause: string; hasDialogue: boolean; spokenSpeakerNumbers: Set<number> } {
   const effectiveLines: Array<{
     speakerIndex: number;
@@ -329,9 +435,10 @@ function buildDialogueClause(
     spokenSpeakerNumbers.add(speakerNum);
 
     const speakerName = nRefs > 0 ? `<Subject ${speakerNum}>` : 'The main character';
+    const mappedAudioNum = subjectNumToAudioNum.get(speakerNum);
     const voiceClause =
-      nVoices > 0 && clampedIndex < nVoices
-        ? ` using strictly the voice timbre and pitch from <Audio ${speakerNum}>`
+      mappedAudioNum !== undefined
+        ? ` using strictly the voice timbre and pitch from <Audio ${mappedAudioNum}>`
         : '';
     const deliveryClause = line.delivery ? `, ${line.delivery}` : '';
     const speakerTag = `S${speakerNum}`;
@@ -398,8 +505,8 @@ export function buildH3FinalPrompt(
 
   const hasStart = Boolean(media.startFrame);
   const hasEnd = Boolean(media.endFrame);
-  const nRefs = media.references.filter(Boolean).length;
-  const nVoices = media.voices.filter(Boolean).length;
+  const { nRefs, nVoices, audioBindings, subjectNumToAudioNum } =
+    resolveCastAndVoiceBindings(media);
 
   // Nothing filled yet — return empty string rather than empty boilerplate
   const hasRawDialogue =
@@ -420,7 +527,7 @@ export function buildH3FinalPrompt(
     params.spokenLine,
     params.language,
     nRefs,
-    nVoices
+    subjectNumToAudioNum
   );
 
   const sound = buildSoundscapeClause(params.soundEffects, hasDialogue);
@@ -483,16 +590,16 @@ export function buildH3FinalPrompt(
     );
   }
 
-  for (let j = 0; j < nVoices; j++) {
-    const speakerNum = j + 1;
-    const speakerSpeaks = hasDialogue && spokenSpeakerNumbers.has(speakerNum);
+  for (const binding of audioBindings) {
+    const { audioNum, targetSubjectNum } = binding;
+    const speakerSpeaks = hasDialogue && spokenSpeakerNumbers.has(targetSubjectNum);
     if (speakerSpeaks) {
       retention.push(
-        `<Audio ${speakerNum}>: reference - transfer strictly the voice timbre, pitch, and cadence to <Subject ${speakerNum}>; do not copy any spoken words, phrases, or background audio from <Audio ${speakerNum}>.`
+        `<Audio ${audioNum}>: reference - transfer strictly the voice timbre, pitch, and cadence to <Subject ${targetSubjectNum}>; do not copy any spoken words, phrases, or background audio from <Audio ${audioNum}>.`
       );
     } else {
       retention.push(
-        `<Audio ${speakerNum}>: silent_reference - no spoken lines are scripted for <Subject ${speakerNum}>; keep <Subject ${speakerNum}> vocally silent and do not emit any words from <Audio ${speakerNum}>.`
+        `<Audio ${audioNum}>: silent_reference - no spoken lines are scripted for <Subject ${targetSubjectNum}>; keep <Subject ${targetSubjectNum}> vocally silent and do not emit any words from <Audio ${audioNum}>.`
       );
     }
   }

@@ -53,6 +53,7 @@ import {
   buildH3FinalPrompt,
   getCastSpeakers,
   getDurationStats,
+  resolveCastAndVoiceBindings,
 } from '../lib/h3PromptBuilder';
 import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { captureVideoFrame } from '../lib/videoFrame';
@@ -127,8 +128,9 @@ export function ComposerPanel({
   const [copiedFinalPrompt, setCopiedFinalPrompt] = useState(false);
 
   const guidance = getComputeGuidance(params);
-  const refCount = media.references.filter(Boolean).length;
-  const voiceCount = media.voices.filter(Boolean).length;
+  const voiceBindings = resolveCastAndVoiceBindings(media);
+  const refCount = voiceBindings.nRefs;
+  const voiceCount = voiceBindings.nVoices;
   const castSpeakers = getCastSpeakers(media, params.referenceLabels);
   const durationStats = getDurationStats(params.duration);
   const filteredShotPresets =
@@ -614,8 +616,8 @@ export function ComposerPanel({
                             {castSpeakers.map((sp) => (
                               <option key={sp.speakerIndex} value={sp.speakerIndex}>
                                 {refCount > 0
-                                  ? `${sp.subjectTag} — ${sp.label}${sp.hasVoice ? ` (Voice ${sp.speakerIndex + 1})` : ''}`
-                                  : `Main character${sp.hasVoice ? ' (Voice 1)' : ''}`}
+                                  ? `${sp.subjectTag} — ${sp.label}${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`
+                                  : `Main character${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`}
                               </option>
                             ))}
                           </select>
@@ -1227,18 +1229,55 @@ export function ComposerPanel({
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                {media.voices.map((voiceFile, idx) => (
-                  <MediaDropzone
-                    key={`voice-${idx}`}
-                    label={`Voice ${idx + 1} (2–15 s)`}
-                    accept="audio/*"
-                    kind="audio"
-                    value={voiceFile}
-                    onChange={(next) => handleVoiceChange(idx, next)}
-                    hint="Upload audio clip"
-                  />
-                ))}
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  {media.voices.map((voiceFile, idx) => {
+                    const binding = voiceBindings.voiceSlotToBinding.get(idx);
+                    const slotLabel = binding
+                      ? `Voice ${idx + 1} · <Audio ${binding.audioNum}> → <Subject ${binding.targetSubjectNum}>`
+                      : `Voice ${idx + 1} (2–15 s)`;
+                    return (
+                      <MediaDropzone
+                        key={`voice-${idx}`}
+                        label={slotLabel}
+                        accept="audio/*"
+                        kind="audio"
+                        value={voiceFile}
+                        onChange={(next) => handleVoiceChange(idx, next)}
+                        hint="Upload audio clip"
+                      />
+                    );
+                  })}
+                </div>
+
+                {voiceCount > refCount && (
+                  <div className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Each voice reference requires a reference image on the backend (currently{' '}
+                      {voiceCount} {voiceCount === 1 ? 'voice' : 'voices'} and {refCount} ref{' '}
+                      {refCount === 1 ? 'image' : 'images'}). Add a matching Ref image above.
+                    </span>
+                  </div>
+                )}
+
+                {voiceCount > 1 && (
+                  <div className="flex items-start gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FDE68A]">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Backend note: <span className="font-mono">run_h3.py</span> currently sends{' '}
+                      <span className="font-mono">audio_prompt_type=&quot;A&quot;</span>, which causes
+                      MiniMax H3 to ignore Voice 2 &amp; 3 (<span className="font-mono">audio_guide2</span>/
+                      <span className="font-mono">3</span>). In{' '}
+                      <span className="font-mono">run_h3.py</span>, set{' '}
+                      <span className="font-mono">
+                        audio_prompt_type=&quot;&quot;.join(t for t, _ in zip(&quot;ABD&quot;, voice_paths))
+                      </span>{' '}
+                      so <span className="font-mono">&quot;AB&quot;</span> /{' '}
+                      <span className="font-mono">&quot;ABD&quot;</span> enables all voices.
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           )}

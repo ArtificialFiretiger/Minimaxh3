@@ -1144,108 +1144,127 @@ export default function App() {
 
   const handleApplyCharacter = useCallback(
     (character: CharacterProfile): { ok: boolean; message: string } => {
-      const currentRefs = media.references.filter((r): r is LocalMediaFile => r !== null);
-      const currentVoices = media.voices.filter((v): v is LocalMediaFile => v !== null);
-      const existingLabels = params.referenceLabels
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s, idx) => idx < currentRefs.length || Boolean(s));
-
+      const currentRefsCount = media.references.filter(Boolean).length;
+      const currentVoicesCount = media.voices.filter(Boolean).length;
+      const rawLabels = params.referenceLabels.split(',').map((s) => s.trim());
       const charLabel = (character.description || character.name).trim();
 
+      const buildUpdatedLabels = (
+        nextRefs: Array<LocalMediaFile | null>,
+        insertedSlot: number,
+        insertedLabel: string
+      ): string => {
+        const labelsBySlot = new Map<number, string>();
+        let oldActiveIdx = 0;
+        for (let slot = 0; slot < 9; slot++) {
+          if (media.references[slot]) {
+            const existing = rawLabels[oldActiveIdx] || '';
+            if (existing) labelsBySlot.set(slot, existing);
+            oldActiveIdx += 1;
+          }
+        }
+        labelsBySlot.set(insertedSlot, insertedLabel);
+
+        const compacted: string[] = [];
+        for (let slot = 0; slot < 9; slot++) {
+          if (nextRefs[slot]) {
+            compacted.push(labelsBySlot.get(slot) || '');
+          }
+        }
+        return compacted.filter((l, i) => Boolean(l) || i < compacted.length - 1).join(', ').replace(/,\s*$/, '');
+      };
+
       if (character.image && character.audio) {
-        if (currentVoices.length >= 3) {
+        if (currentVoicesCount >= 3) {
           return { ok: false, message: 'All 3 voice slots are full. Clear a voice slot first.' };
         }
-        if (currentRefs.length >= 9) {
+        if (currentRefsCount >= 9) {
           return { ok: false, message: 'All 9 reference image slots are full.' };
         }
 
-        // Insert at currentVoices.length so Voice N pairs 1:1 with Reference N in run_h3.py
-        const insertIdx = currentVoices.length;
-        const nextRefs = [...currentRefs];
-        nextRefs.splice(insertIdx, 0, cloneLocalMedia(character.image)!);
-        const paddedRefs: Array<LocalMediaFile | null> = Array.from(
-          { length: 9 },
-          (_, i) => nextRefs[i] ?? null
+        // Pair Ref N + Voice N in the first slot (0..2) where both are free so existing cast indices stay stable
+        const pairedSlot = [0, 1, 2].find(
+          (i) => media.references[i] === null && media.voices[i] === null
         );
-
-        const nextVoices = [...currentVoices];
-        nextVoices.splice(insertIdx, 0, cloneLocalMedia(character.audio)!);
-        const paddedVoices: Array<LocalMediaFile | null> = Array.from(
-          { length: 3 },
-          (_, i) => nextVoices[i] ?? null
-        );
-
-        const nextLabels = [...existingLabels];
-        while (nextLabels.length < currentRefs.length) {
-          nextLabels.push('');
+        if (pairedSlot === undefined) {
+          return {
+            ok: false,
+            message: 'Ref 1–3 slots are already occupied. Clear one of Ref 1–3 to attach a paired image + voice.',
+          };
         }
-        nextLabels.splice(insertIdx, 0, charLabel);
-        const finalLabels = nextLabels.filter((l, i) => Boolean(l) || i < nextRefs.length).join(', ');
+
+        const nextRefs = [...media.references];
+        nextRefs[pairedSlot] = cloneLocalMedia(character.image)!;
+
+        const nextVoices = [...media.voices];
+        nextVoices[pairedSlot] = cloneLocalMedia(character.audio)!;
+
+        const finalLabels = buildUpdatedLabels(nextRefs, pairedSlot, charLabel);
 
         setMedia((prev) => ({
           ...prev,
-          references: paddedRefs,
-          voices: paddedVoices,
+          references: nextRefs,
+          voices: nextVoices,
         }));
         setParams((prev) => ({
           ...prev,
-          referenceLabels: finalLabels.replace(/,\s*$/, ''),
+          referenceLabels: finalLabels,
         }));
         return {
           ok: true,
-          message: `Added ${character.name} to Ref ${insertIdx + 1} + Voice ${insertIdx + 1}.`,
+          message: `Added ${character.name} to Ref ${pairedSlot + 1} + Voice ${pairedSlot + 1}.`,
         };
       }
 
       if (character.image) {
-        if (currentRefs.length >= 9) {
+        const emptyRefSlot = media.references.findIndex((r) => r === null);
+        if (emptyRefSlot === -1) {
           return { ok: false, message: 'All 9 reference image slots are full.' };
         }
-        const insertIdx = currentRefs.length;
-        const nextRefs = [...currentRefs, cloneLocalMedia(character.image)!];
-        const paddedRefs: Array<LocalMediaFile | null> = Array.from(
-          { length: 9 },
-          (_, i) => nextRefs[i] ?? null
-        );
-        const nextLabels = [...existingLabels];
-        while (nextLabels.length < insertIdx) {
-          nextLabels.push('');
-        }
-        nextLabels[insertIdx] = charLabel;
+        const nextRefs = [...media.references];
+        nextRefs[emptyRefSlot] = cloneLocalMedia(character.image)!;
 
-        setMedia((prev) => ({ ...prev, references: paddedRefs }));
+        const finalLabels = buildUpdatedLabels(nextRefs, emptyRefSlot, charLabel);
+
+        setMedia((prev) => ({ ...prev, references: nextRefs }));
         setParams((prev) => ({
           ...prev,
-          referenceLabels: nextLabels.filter(Boolean).join(', '),
+          referenceLabels: finalLabels,
         }));
         return {
           ok: true,
-          message: `Added ${character.name} to Ref ${insertIdx + 1}.`,
+          message: `Added ${character.name} to Ref ${emptyRefSlot + 1}.`,
         };
       }
 
       if (character.audio) {
-        if (currentVoices.length >= 3) {
+        if (currentVoicesCount >= 3) {
           return { ok: false, message: 'All 3 voice slots are full.' };
         }
-        if (currentVoices.length >= currentRefs.length) {
+        if (currentVoicesCount >= currentRefsCount) {
           return {
             ok: false,
-            message: `${character.name} only has audio—add a reference image first so Voice ${currentVoices.length + 1} has a face to match.`,
+            message: `${character.name} only has audio—add a reference image first so the voice has a face to match.`,
           };
         }
-        const insertIdx = currentVoices.length;
-        const nextVoices = [...currentVoices, cloneLocalMedia(character.audio)!];
-        const paddedVoices: Array<LocalMediaFile | null> = Array.from(
-          { length: 3 },
-          (_, i) => nextVoices[i] ?? null
+        // Prefer an unvoiced Ref slot in 0..2, otherwise first open voice slot
+        const matchingSlot = [0, 1, 2].find(
+          (i) => media.references[i] !== null && media.voices[i] === null
         );
-        setMedia((prev) => ({ ...prev, voices: paddedVoices }));
+        const targetVoiceSlot =
+          matchingSlot !== undefined
+            ? matchingSlot
+            : media.voices.findIndex((v) => v === null);
+        if (targetVoiceSlot === -1) {
+          return { ok: false, message: 'All 3 voice slots are full.' };
+        }
+
+        const nextVoices = [...media.voices];
+        nextVoices[targetVoiceSlot] = cloneLocalMedia(character.audio)!;
+        setMedia((prev) => ({ ...prev, voices: nextVoices }));
         return {
           ok: true,
-          message: `Added ${character.name}'s voice to Voice ${insertIdx + 1}.`,
+          message: `Added ${character.name}'s voice to Voice ${targetVoiceSlot + 1}.`,
         };
       }
 
