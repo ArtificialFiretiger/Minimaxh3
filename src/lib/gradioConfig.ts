@@ -178,7 +178,7 @@ export const EXAMPLE_PROMPTS: ExamplePrompt[] = [
       'A young woman in a cozy cafe looks up from her laptop, smiles warmly at the camera and leans forward.',
     spokenLine: 'You made it! I saved you the best seat by the window.',
     language: 'English',
-    soundEffects: 'Quiet cafe chatter, an espresso machine hissing, cups clinking.',
+    soundEffects: 'Soft espresso machine steam, ceramic cups clinking gently.',
     backgroundMusic: 'Soft lo-fi jazz.',
   },
   {

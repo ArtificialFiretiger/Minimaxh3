@@ -556,7 +556,7 @@ export function ComposerPanel({
                           src={sp.previewUrl}
                           alt={sp.label}
                           referrerPolicy="no-referrer"
-                          className="h-4 w-4 rounded-sm object-cover"
+                          className="h-4 w-4 rounded-sm bg-[#07080A] object-contain"
                         />
                       )}
                       <span>+ {sp.label}</span>
@@ -579,8 +579,9 @@ export function ComposerPanel({
 
             {params.dialogueLines.length === 0 ? (
               <p className="text-xs text-[#6E7789]">
-                No spoken lines added yet. Add dialogue turns above to assign exact lines, languages,
-                and cloned voices (`&lt;Subject N&gt;` + `&lt;Audio N&gt;`) to your cast characters.
+                No spoken lines added. Unscripted shots enforce closed-mouth silence so characters do
+                not improvise speech. Add dialogue turns above to assign exact spoken words and
+                voices.
               </p>
             ) : (
               <div className="space-y-2.5">
@@ -714,6 +715,9 @@ export function ComposerPanel({
                     </div>
                   );
                 })}
+                <p className="text-[11px] text-[#6E7789]">
+                  Strict verbatim mode: lines are normalized inside &lt;d&gt;[Language] ...&lt;/d&gt; tags with timbre-only audio constraints and closed-mouth silence bounds.
+                </p>
               </div>
             )}
           </div>
@@ -1114,7 +1118,7 @@ export function ComposerPanel({
                               src={char.image.previewUrl}
                               alt={char.name}
                               referrerPolicy="no-referrer"
-                              className="h-full w-full object-cover"
+                              className="h-full w-full object-contain"
                             />
                           ) : (
                             <Volume2 className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />

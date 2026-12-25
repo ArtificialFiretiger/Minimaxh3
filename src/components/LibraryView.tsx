@@ -416,7 +416,7 @@ export function LibraryView({
                           src={vid.thumbnailUrl}
                           alt={vid.name}
                           loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                          className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
                         />
                       ) : (
                         <video
@@ -424,7 +424,7 @@ export function LibraryView({
                           muted
                           playsInline
                           preload="metadata"
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-contain"
                         />
                       )}
                       <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">

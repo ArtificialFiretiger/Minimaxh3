@@ -222,15 +222,15 @@ export function MediaDropzone({
                 openPicker();
               }
             }}
-            className={`group relative overflow-hidden rounded-md border border-[#313847] bg-[#0B0D10] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] ${
-              compact ? 'aspect-square' : 'aspect-video'
+            className={`group relative overflow-hidden rounded-md border border-[#313847] bg-[#07080A] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] ${
+              compact ? 'aspect-square' : 'aspect-[4/3]'
             }`}
           >
             <img
               src={value.previewUrl}
               alt={label}
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain"
             />
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 py-2">
               <p className="truncate text-[11px] font-medium text-[#F1F3F7]">{value.name}</p>

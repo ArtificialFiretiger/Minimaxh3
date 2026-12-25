@@ -447,13 +447,13 @@ export function CharactersView({
                     className="flex flex-col justify-between rounded-md border border-[#222732] bg-[#12151B] overflow-hidden"
                   >
                     <div>
-                      <div className="relative aspect-[16/10] bg-[#07080A] border-b border-[#222732] flex items-center justify-center overflow-hidden">
+                      <div className="relative aspect-[4/3] bg-[#07080A] border-b border-[#222732] flex items-center justify-center overflow-hidden">
                         {char.image ? (
                           <img
                             src={char.image.previewUrl}
                             alt={char.name}
                             referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
+                            className="h-full w-full object-contain"
                           />
                         ) : (
                           <div className="flex flex-col items-center gap-1.5 text-[#6E7789]">
