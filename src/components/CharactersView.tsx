@@ -5,6 +5,7 @@ import {
   Edit3,
   Loader2,
   Plus,
+  RefreshCw,
   Trash2,
   Upload,
   UserPlus,
@@ -21,6 +22,9 @@ import { MediaDropzone } from './MediaDropzone';
 
 interface CharactersViewProps {
   characters: CharacterProfile[];
+  charactersLoading?: boolean;
+  charactersError?: string | null;
+  onRefreshCharacters?: () => Promise<void>;
   onSaveCharacter: (profile: CharacterProfile) => Promise<void>;
   onImportCharacters: (profiles: CharacterProfile[]) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
@@ -30,6 +34,9 @@ interface CharactersViewProps {
 
 export function CharactersView({
   characters,
+  charactersLoading = false,
+  charactersError = null,
+  onRefreshCharacters,
   onSaveCharacter,
   onImportCharacters,
   onDeleteCharacter,
@@ -43,6 +50,7 @@ export function CharactersView({
   const [image, setImage] = useState<LocalMediaFile | null>(null);
   const [audio, setAudio] = useState<LocalMediaFile | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [ioFeedback, setIoFeedback] = useState<{ ok: boolean; message: string } | null>(null);
@@ -182,6 +190,25 @@ export function CharactersView({
     }
   };
 
+  const handleDelete = async (char: CharacterProfile) => {
+    if (deletingId) return;
+    setDeletingId(char.id);
+    setIoFeedback(null);
+    try {
+      await onDeleteCharacter(char.id);
+      if (editingId === char.id) {
+        resetForm();
+      }
+    } catch (err) {
+      setIoFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : `Unable to delete ${char.name}.`,
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#222732] pb-5">
@@ -190,12 +217,28 @@ export function CharactersView({
             Character Library
           </h1>
           <p className="mt-1 text-sm text-[#9BA3B4]">
-            Save character reference images and WAV voice clips locally, export/import bundles, and
-            populate Compose slots in one click.
+            Save character reference images and WAV voice clips on your server, export/import
+            bundles, and populate Compose slots in one click.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onRefreshCharacters && (
+            <button
+              type="button"
+              onClick={() => {
+                void onRefreshCharacters();
+              }}
+              disabled={charactersLoading}
+              className="flex h-9 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#12151B] px-3.5 text-xs font-medium text-[#F1F3F7] transition-colors hover:border-[#414B60] disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${charactersLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              Refresh
+            </button>
+          )}
           <input
             ref={importInputRef}
             type="file"
@@ -239,6 +282,12 @@ export function CharactersView({
           </button>
         </div>
       </div>
+
+      {charactersError && (
+        <div className="rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+          {charactersError}
+        </div>
+      )}
 
       {ioFeedback && (
         <div
@@ -371,7 +420,12 @@ export function CharactersView({
             </h2>
           </div>
 
-          {characters.length === 0 ? (
+          {charactersLoading && characters.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2.5 rounded-md border border-[#222732] bg-[#12151B] py-16 px-6 text-center">
+              <Loader2 className="h-7 w-7 animate-spin text-[#E59F3D]" aria-hidden="true" />
+              <p className="text-sm font-medium text-[#F1F3F7]">Loading characters from server...</p>
+            </div>
+          ) : characters.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2.5 rounded-md border border-[#222732] bg-[#12151B] py-16 px-6 text-center">
               <Users className="h-8 w-8 text-[#3D4658]" aria-hidden="true" />
               <p className="font-display text-base font-semibold text-[#F1F3F7]">
@@ -379,7 +433,7 @@ export function CharactersView({
               </p>
               <p className="max-w-sm text-xs leading-relaxed text-[#9BA3B4]">
                 Add a character with a reference portrait and a 2–15 s WAV voice sample on the left.
-                Saved characters stay stored in your browser and populate Reference + Voice slots in
+                Saved characters are stored on your server and populate Reference + Voice slots in
                 one click.
               </p>
             </div>
@@ -485,12 +539,19 @@ export function CharactersView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteCharacter(char.id)}
+                          onClick={() => {
+                            void handleDelete(char);
+                          }}
+                          disabled={deletingId === char.id}
                           title="Delete character"
                           aria-label={`Delete ${char.name}`}
-                          className="flex h-8 w-8 items-center justify-center rounded-sm text-[#6E7789] hover:text-[#EF4444]"
+                          className="flex h-8 w-8 items-center justify-center rounded-sm text-[#6E7789] hover:text-[#EF4444] disabled:opacity-45"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          {deletingId === char.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
                         </button>
                       </div>
                     </div>

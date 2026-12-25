@@ -22,6 +22,7 @@ export interface LocalMediaFile {
   name: string;
   size: number;
   type: string;
+  serverUrl?: string;
 }
 
 export interface CharacterProfile {

@@ -23,6 +23,12 @@ const VIDEOS_DIR = path.resolve(__dirname, 'videos');
 const THUMBS_DIR = path.join(VIDEOS_DIR, 'thumbs');
 const META_DIR = path.join(VIDEOS_DIR, 'meta');
 
+const MAX_CHAR_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_CHAR_AUDIO_BYTES = 35 * 1024 * 1024;
+const CHARACTERS_DIR = path.resolve(__dirname, 'characters');
+const CHARACTERS_ASSETS_DIR = path.join(CHARACTERS_DIR, 'assets');
+const CHARACTERS_META_DIR = path.join(CHARACTERS_DIR, 'meta');
+
 const IMAGE_EXT_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -325,6 +331,302 @@ async function listVideoRecords() {
   return records;
 }
 
+interface StoredCharacterAssetMeta {
+  file: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+interface StoredCharacterMeta {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  image: StoredCharacterAssetMeta | null;
+  audio: StoredCharacterAssetMeta | null;
+}
+
+const AUDIO_MIME_TO_EXT: Record<string, string> = {
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/vnd.wave': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'video/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'ogg',
+  'audio/flac': 'flac',
+  'audio/x-flac': 'flac',
+  'audio/webm': 'webm',
+  'video/webm': 'webm',
+};
+
+async function ensureCharacterDirs(): Promise<void> {
+  await fs.mkdir(CHARACTERS_DIR, { recursive: true });
+  await fs.mkdir(CHARACTERS_ASSETS_DIR, { recursive: true });
+  await fs.mkdir(CHARACTERS_META_DIR, { recursive: true });
+}
+
+function isValidCharacterId(id: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,79}$/.test(id);
+}
+
+function isAllowedCharacterAssetName(name: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/.test(name);
+}
+
+function sanitizeOriginalCharacterFilename(raw: unknown, fallback: string): string {
+  const str = typeof raw === 'string' ? raw : '';
+  const base = path.basename(str.replace(/\\/g, '/'));
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 80);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : fallback;
+}
+
+async function unlinkConfinedCharacterAsset(assetFile: string | null | undefined): Promise<void> {
+  if (!assetFile || !isAllowedCharacterAssetName(assetFile)) return;
+  const resolved = path.resolve(CHARACTERS_ASSETS_DIR, assetFile);
+  if (!resolved.startsWith(CHARACTERS_ASSETS_DIR + path.sep)) return;
+  await fs.unlink(resolved).catch(() => {});
+}
+
+function verifyCharacterImageMagic(buf: Buffer, ext: string): boolean {
+  if (ext === 'png') {
+    return (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (ext === 'jpg') {
+    return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === 'gif') {
+    const head = buf.subarray(0, 6).toString('ascii');
+    return head === 'GIF87a' || head === 'GIF89a';
+  }
+  if (ext === 'bmp') {
+    return buf.length >= 2 && buf.subarray(0, 2).toString('ascii') === 'BM';
+  }
+  if (ext === 'webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (ext === 'avif') {
+    const brand = buf.length >= 12 ? buf.subarray(8, 12).toString('ascii') : '';
+    return (
+      buf.length >= 12 &&
+      buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+      (brand === 'avif' || brand === 'avis' || brand === 'mif1')
+    );
+  }
+  return false;
+}
+
+function verifyCharacterAudioMagic(buf: Buffer, ext: string): boolean {
+  if (buf.length < 12) return false;
+  if (ext === 'wav') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WAVE'
+    );
+  }
+  if (ext === 'flac') {
+    return buf.subarray(0, 4).toString('ascii') === 'fLaC';
+  }
+  if (ext === 'ogg') {
+    return buf.subarray(0, 4).toString('ascii') === 'OggS';
+  }
+  if (ext === 'webm') {
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
+  if (ext === 'm4a') {
+    return buf.subarray(4, 8).toString('ascii') === 'ftyp';
+  }
+  if (ext === 'mp3') {
+    return (
+      buf.subarray(0, 3).toString('ascii') === 'ID3' ||
+      (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+    );
+  }
+  if (ext === 'aac') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'ADIF' ||
+      (buf[0] === 0xff && (buf[1] & 0xf0) === 0xf0)
+    );
+  }
+  return false;
+}
+
+function decodeCharacterImageDataUrl(rawMedia: unknown) {
+  if (!rawMedia || typeof rawMedia !== 'object') {
+    throw new Error('Invalid image payload.');
+  }
+  const media = rawMedia as { dataUrl?: unknown; name?: unknown };
+  const dataUrl = typeof media.dataUrl === 'string' ? media.dataUrl.trim() : '';
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    throw new Error('Unsupported image format in character upload.');
+  }
+  const sub = match[1].toLowerCase();
+  const ext = sub === 'jpeg' ? 'jpg' : sub;
+  const mime = `image/${sub === 'jpg' ? 'jpeg' : sub}`;
+  const bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (bytes.length === 0) {
+    throw new Error('Empty image payload.');
+  }
+  if (bytes.length > MAX_CHAR_IMAGE_BYTES) {
+    throw new Error('Character image exceeds the 25 MB limit.');
+  }
+  if (!verifyCharacterImageMagic(bytes, ext)) {
+    throw new Error('Image content does not match its declared format.');
+  }
+  return {
+    bytes,
+    ext,
+    mime,
+    name: sanitizeOriginalCharacterFilename(media.name, `character.${ext}`),
+    size: bytes.length,
+  };
+}
+
+function decodeCharacterAudioDataUrl(rawMedia: unknown) {
+  if (!rawMedia || typeof rawMedia !== 'object') {
+    throw new Error('Invalid audio payload.');
+  }
+  const media = rawMedia as { dataUrl?: unknown; name?: unknown };
+  const dataUrl = typeof media.dataUrl === 'string' ? media.dataUrl.trim() : '';
+  const match = dataUrl.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    throw new Error('Unsupported audio encoding in character upload.');
+  }
+  const mime = match[1].toLowerCase();
+  const ext = AUDIO_MIME_TO_EXT[mime];
+  if (!ext) {
+    throw new Error(`Unsupported audio MIME type "${mime}".`);
+  }
+  const bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (bytes.length < 12) {
+    throw new Error('Empty or corrupt audio payload.');
+  }
+  if (bytes.length > MAX_CHAR_AUDIO_BYTES) {
+    throw new Error('Character audio exceeds the 35 MB limit.');
+  }
+  if (!verifyCharacterAudioMagic(bytes, ext)) {
+    throw new Error('Audio content does not match a valid audio stream header.');
+  }
+  return {
+    bytes,
+    ext,
+    mime: mime === 'video/mp4' ? 'audio/mp4' : mime,
+    name: sanitizeOriginalCharacterFilename(media.name, `voice.${ext}`),
+    size: bytes.length,
+  };
+}
+
+async function writeCharacterAssetFile(
+  id: string,
+  slot: 'image' | 'audio',
+  decoded: { bytes: Buffer; ext: string }
+): Promise<string> {
+  const rand = crypto.randomBytes(4).toString('hex');
+  const filename = `${id}-${slot}-${rand}.${decoded.ext}`;
+  const destPath = path.resolve(CHARACTERS_ASSETS_DIR, filename);
+  if (!destPath.startsWith(CHARACTERS_ASSETS_DIR + path.sep)) {
+    throw new Error('Invalid asset path.');
+  }
+  await fs.writeFile(destPath, decoded.bytes);
+  return filename;
+}
+
+async function readCharacterMeta(id: string): Promise<StoredCharacterMeta | null> {
+  if (!isValidCharacterId(id)) return null;
+  const metaPath = path.resolve(CHARACTERS_META_DIR, `${id}.json`);
+  if (!metaPath.startsWith(CHARACTERS_META_DIR + path.sep)) return null;
+  try {
+    const raw = await fs.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as StoredCharacterMeta) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function formatCharacterResponse(meta: StoredCharacterMeta) {
+  let imageOut: { url: string; name: string; type: string; size: number } | null = null;
+  if (meta.image && isAllowedCharacterAssetName(meta.image.file)) {
+    try {
+      const stat = await fs.stat(path.join(CHARACTERS_ASSETS_DIR, meta.image.file));
+      if (stat.isFile()) {
+        imageOut = {
+          url: `/characters/assets/${encodeURIComponent(meta.image.file)}`,
+          name: meta.image.name || meta.image.file,
+          type: meta.image.type || 'image/png',
+          size: meta.image.size || stat.size,
+        };
+      }
+    } catch {
+      // missing asset
+    }
+  }
+
+  let audioOut: { url: string; name: string; type: string; size: number } | null = null;
+  if (meta.audio && isAllowedCharacterAssetName(meta.audio.file)) {
+    try {
+      const stat = await fs.stat(path.join(CHARACTERS_ASSETS_DIR, meta.audio.file));
+      if (stat.isFile()) {
+        audioOut = {
+          url: `/characters/assets/${encodeURIComponent(meta.audio.file)}`,
+          name: meta.audio.name || meta.audio.file,
+          type: meta.audio.type || 'audio/wav',
+          size: meta.audio.size || stat.size,
+        };
+      }
+    } catch {
+      // missing asset
+    }
+  }
+
+  return {
+    id: meta.id,
+    name: meta.name,
+    description: meta.description || '',
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+    image: imageOut,
+    audio: audioOut,
+  };
+}
+
+async function listServerCharacters() {
+  await ensureCharacterDirs();
+  const entries = await fs.readdir(CHARACTERS_META_DIR, { withFileTypes: true });
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const id = entry.name.slice(0, -5);
+    const meta = await readCharacterMeta(id);
+    if (!meta || !isValidCharacterId(meta.id)) continue;
+    records.push(await formatCharacterResponse(meta));
+  }
+  records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return records;
+}
+
 async function fetchPublicRemoteUrl(
   rawUrl: string,
   acceptHeader: string,
@@ -529,9 +831,11 @@ function renderVideosGalleryHtml(
 
 async function startServer() {
   await ensureVideoDirs();
+  await ensureCharacterDirs();
   const app = express();
   app.use('/api/fetch-media', express.json({ limit: '64kb' }));
   app.use('/api/videos', express.json({ limit: '6mb' }));
+  app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '70mb' }));
 
   app.post('/api/fetch-media', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
@@ -807,7 +1111,164 @@ async function startServer() {
     }
   });
 
-  app.all('/api/*', (_req, res) => {
+  app.get(['/api/characters', '/h3minimax/api/characters'], async (_req, res) => {
+    try {
+      const characters = await listServerCharacters();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ characters });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to list characters.' });
+    }
+  });
+
+  app.post(['/api/characters', '/h3minimax/api/characters'], async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : null;
+    if (!body) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+
+    if (action === 'delete') {
+      if (!isValidCharacterId(id)) {
+        res.status(400).json({ error: 'Invalid character ID.' });
+        return;
+      }
+      const existing = await readCharacterMeta(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      await Promise.all([
+        unlinkConfinedCharacterAsset(existing.image?.file),
+        unlinkConfinedCharacterAsset(existing.audio?.file),
+        fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
+      ]);
+      res.json({ deleted: id });
+      return;
+    }
+
+    if (!isValidCharacterId(id)) {
+      res.status(400).json({ error: 'Invalid character ID.' });
+      return;
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+    if (!name) {
+      res.status(400).json({ error: 'Character name is required.' });
+      return;
+    }
+
+    const description =
+      typeof body.description === 'string' ? body.description.trim().slice(0, 400) : '';
+
+    await ensureCharacterDirs();
+    const existing = await readCharacterMeta(id);
+    const now = new Date().toISOString();
+    const rawCreated = typeof body.createdAt === 'string' ? body.createdAt : '';
+    const createdAt =
+      existing?.createdAt ||
+      (rawCreated && !Number.isNaN(Date.parse(rawCreated)) ? rawCreated : now);
+
+    const keepImage = Boolean(body.keepImage);
+    const keepAudio = Boolean(body.keepAudio);
+    let newImageMeta: StoredCharacterAssetMeta | null = null;
+    let newAudioMeta: StoredCharacterAssetMeta | null = null;
+    const createdFiles: string[] = [];
+    const filesToDeleteAfter: string[] = [];
+
+    try {
+      if (body.image && typeof body.image === 'object' && body.image.dataUrl) {
+        const decoded = decodeCharacterImageDataUrl(body.image);
+        const savedFile = await writeCharacterAssetFile(id, 'image', decoded);
+        createdFiles.push(savedFile);
+        newImageMeta = {
+          file: savedFile,
+          name: decoded.name,
+          type: decoded.mime,
+          size: decoded.size,
+        };
+        if (existing?.image?.file) {
+          filesToDeleteAfter.push(existing.image.file);
+        }
+      } else if (keepImage && existing?.image?.file) {
+        newImageMeta = existing.image;
+      } else if (existing?.image?.file) {
+        filesToDeleteAfter.push(existing.image.file);
+      }
+
+      if (body.audio && typeof body.audio === 'object' && body.audio.dataUrl) {
+        const decoded = decodeCharacterAudioDataUrl(body.audio);
+        const savedFile = await writeCharacterAssetFile(id, 'audio', decoded);
+        createdFiles.push(savedFile);
+        newAudioMeta = {
+          file: savedFile,
+          name: decoded.name,
+          type: decoded.mime,
+          size: decoded.size,
+        };
+        if (existing?.audio?.file) {
+          filesToDeleteAfter.push(existing.audio.file);
+        }
+      } else if (keepAudio && existing?.audio?.file) {
+        newAudioMeta = existing.audio;
+      } else if (existing?.audio?.file) {
+        filesToDeleteAfter.push(existing.audio.file);
+      }
+
+      if (!newImageMeta && !newAudioMeta) {
+        throw new Error('Character must include at least an image or voice audio clip.');
+      }
+
+      const record: StoredCharacterMeta = {
+        id,
+        name,
+        description,
+        createdAt,
+        updatedAt: now,
+        image: newImageMeta,
+        audio: newAudioMeta,
+      };
+
+      const metaPath = path.resolve(CHARACTERS_META_DIR, `${id}.json`);
+      if (!metaPath.startsWith(CHARACTERS_META_DIR + path.sep)) {
+        throw new Error('Invalid character metadata path.');
+      }
+      await fs.writeFile(metaPath, JSON.stringify(record, null, 2), 'utf8');
+
+      await Promise.all(filesToDeleteAfter.map((f) => unlinkConfinedCharacterAsset(f)));
+
+      res.json({ character: await formatCharacterResponse(record) });
+    } catch (err) {
+      await Promise.all(createdFiles.map((f) => unlinkConfinedCharacterAsset(f)));
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save character on server.',
+      });
+    }
+  });
+
+  app.delete(['/api/characters/:id', '/h3minimax/api/characters/:id'], async (req, res) => {
+    const id = path.basename(req.params.id || '');
+    if (!isValidCharacterId(id)) {
+      res.status(400).json({ error: 'Invalid character ID.' });
+      return;
+    }
+    const existing = await readCharacterMeta(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found.' });
+      return;
+    }
+    await Promise.all([
+      unlinkConfinedCharacterAsset(existing.image?.file),
+      unlinkConfinedCharacterAsset(existing.audio?.file),
+      fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
+    ]);
+    res.json({ deleted: id });
+  });
+
+  app.all(['/api/*', '/h3minimax/api/*'], (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
@@ -825,10 +1286,18 @@ async function startServer() {
     }
   });
 
-  app.use('/videos/meta', (_req, res) => {
+  app.use(['/videos/meta', '/h3minimax/videos/meta'], (_req, res) => {
     res.status(403).json({ error: 'Access denied.' });
   });
-  app.use('/videos', express.static(VIDEOS_DIR, { fallthrough: false }));
+  app.use(['/videos', '/h3minimax/videos'], express.static(VIDEOS_DIR, { fallthrough: false }));
+
+  app.use(['/characters/meta', '/h3minimax/characters/meta'], (_req, res) => {
+    res.status(403).json({ error: 'Access denied.' });
+  });
+  app.use(
+    ['/characters/assets', '/h3minimax/characters/assets'],
+    express.static(CHARACTERS_ASSETS_DIR, { fallthrough: false })
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

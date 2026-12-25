@@ -21,9 +21,9 @@ import type {
 import { DEFAULT_ENDPOINT_URL, DEFAULT_PARAMS, STORAGE_KEYS } from './lib/gradioConfig';
 import {
   cloneLocalMedia,
-  deleteCharacterFromDb,
-  loadCharactersFromDb,
-  saveCharacterToDb,
+  deleteCharacterFromServer,
+  loadAndSyncCharacters,
+  saveCharacterToServer,
 } from './lib/characterStore';
 import {
   deleteServerVideo,
@@ -172,6 +172,8 @@ export default function App() {
   const [autoRunQueue, setAutoRunQueue] = useState<boolean>(true);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
+  const [charactersLoading, setCharactersLoading] = useState<boolean>(false);
+  const [charactersError, setCharactersError] = useState<string | null>(null);
   const [startFrameToken, setStartFrameToken] = useState<number>(0);
   const [serverVideos, setServerVideos] = useState<ServerVideoRecord[]>([]);
   const [serverVideosLoading, setServerVideosLoading] = useState<boolean>(false);
@@ -295,6 +297,26 @@ export default function App() {
       }
     }, 2000);
   }, [clearAdvanceTimer]);
+
+  const refreshCharacters = useCallback(async () => {
+    setCharactersLoading(true);
+    setCharactersError(null);
+    try {
+      const result = await loadAndSyncCharacters();
+      setCharacters(result.characters);
+      if (result.error) {
+        setCharactersError(result.error);
+      }
+      if (result.migratedCount > 0) {
+        appendLog(
+          'system',
+          `Migrated ${result.migratedCount} local character${result.migratedCount === 1 ? '' : 's'} to server.`
+        );
+      }
+    } finally {
+      setCharactersLoading(false);
+    }
+  }, [appendLog]);
 
   const refreshServerVideos = useCallback(async () => {
     setServerVideosLoading(true);
@@ -689,11 +711,9 @@ export default function App() {
 
   // Load saved Character Library profiles & server /videos archive on mount
   useEffect(() => {
-    loadCharactersFromDb().then((loaded) => {
-      setCharacters(loaded);
-    });
+    refreshCharacters();
     refreshServerVideos();
-  }, [refreshServerVideos]);
+  }, [refreshCharacters, refreshServerVideos]);
 
   // Check endpoint connectivity, reconcile stale local jobs, and sync server state on mount
   useEffect(() => {
@@ -1034,12 +1054,13 @@ export default function App() {
   }, [params, media, enqueueCurrent, buildJobRecord, dispatchGeneration]);
 
   const handleSaveCharacter = useCallback(async (profile: CharacterProfile) => {
-    await saveCharacterToDb(profile);
+    const saved = await saveCharacterToServer(profile);
+    setCharactersError(null);
     setCharacters((prev) => {
-      const exists = prev.some((c) => c.id === profile.id);
+      const exists = prev.some((c) => c.id === saved.id);
       const next = exists
-        ? prev.map((c) => (c.id === profile.id ? profile : c))
-        : [profile, ...prev];
+        ? prev.map((c) => (c.id === saved.id ? saved : c))
+        : [saved, ...prev];
       return next.sort(
         (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
       );
@@ -1048,10 +1069,14 @@ export default function App() {
 
   const handleImportCharacters = useCallback(async (profiles: CharacterProfile[]) => {
     if (profiles.length === 0) return;
-    await Promise.all(profiles.map((p) => saveCharacterToDb(p)));
+    const savedProfiles: CharacterProfile[] = [];
+    for (const p of profiles) {
+      savedProfiles.push(await saveCharacterToServer(p));
+    }
+    setCharactersError(null);
     setCharacters((prev) => {
       const byId = new Map(prev.map((c) => [c.id, c]));
-      for (const p of profiles) {
+      for (const p of savedProfiles) {
         byId.set(p.id, p);
       }
       return Array.from(byId.values()).sort(
@@ -1061,7 +1086,8 @@ export default function App() {
   }, []);
 
   const handleDeleteCharacter = useCallback(async (id: string) => {
-    await deleteCharacterFromDb(id);
+    await deleteCharacterFromServer(id);
+    setCharactersError(null);
     setCharacters((prev) => prev.filter((c) => c.id !== id));
   }, []);
 
@@ -1534,6 +1560,9 @@ export default function App() {
         {activeTab === 'characters' && (
           <CharactersView
             characters={characters}
+            charactersLoading={charactersLoading}
+            charactersError={charactersError}
+            onRefreshCharacters={refreshCharacters}
             onSaveCharacter={handleSaveCharacter}
             onImportCharacters={handleImportCharacters}
             onDeleteCharacter={handleDeleteCharacter}

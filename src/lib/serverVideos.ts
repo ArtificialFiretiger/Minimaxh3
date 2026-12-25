@@ -4,7 +4,7 @@ export type ServerVideoBackend = 'express' | 'php';
 
 let cachedBackend: ServerVideoBackend | null = null;
 
-function resolveRelativeUrl(relPath: string): string {
+export function resolveRelativeUrl(relPath: string): string {
   try {
     return new URL(relPath, window.location.href).toString();
   } catch {

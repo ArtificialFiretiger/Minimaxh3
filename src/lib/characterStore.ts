@@ -1,4 +1,5 @@
 import type { CharacterProfile, LocalMediaFile } from '../types';
+import { detectServerBackend, resolveRelativeUrl, toAbsoluteServerUrl } from './serverVideos';
 
 const DB_NAME = 'h3studio_characters_db';
 const DB_VERSION = 1;
@@ -137,6 +138,7 @@ export function cloneLocalMedia(media: LocalMediaFile | null): LocalMediaFile | 
     name: media.name,
     size: media.size,
     type: media.type,
+    ...(media.serverUrl ? { serverUrl: media.serverUrl } : {}),
   };
 }
 
@@ -401,4 +403,228 @@ export async function parseAndImportCharacters(
 
   return imported;
 }
+
+interface ServerCharacterAssetInfo {
+  url: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+interface ServerCharacterRecord {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  image: ServerCharacterAssetInfo | null;
+  audio: ServerCharacterAssetInfo | null;
+}
+
+async function getCharactersEndpoint(): Promise<{ url: string; backend: 'express' | 'php' }> {
+  const backend = await detectServerBackend();
+  return {
+    backend,
+    url: backend === 'php' ? resolveRelativeUrl('api/characters.php') : '/api/characters',
+  };
+}
+
+async function hydrateServerAsset(asset: ServerCharacterAssetInfo | null): Promise<LocalMediaFile | null> {
+  if (!asset || !asset.url) return null;
+  try {
+    const absUrl = toAbsoluteServerUrl(asset.url);
+    const res = await fetch(absUrl, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const mime = asset.type || blob.type || 'application/octet-stream';
+    const file = new File([blob], asset.name || 'character-asset', { type: mime });
+    return {
+      file,
+      previewUrl: URL.createObjectURL(file),
+      name: asset.name || file.name,
+      size: file.size || asset.size,
+      type: mime,
+      serverUrl: asset.url,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function hydrateServerCharacter(record: ServerCharacterRecord): Promise<CharacterProfile> {
+  const [image, audio] = await Promise.all([
+    hydrateServerAsset(record.image),
+    hydrateServerAsset(record.audio),
+  ]);
+  return {
+    id: record.id,
+    name: record.name,
+    description: record.description || '',
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    image,
+    audio,
+  };
+}
+
+export async function fetchServerCharacters(): Promise<CharacterProfile[]> {
+  const { url } = await getCharactersEndpoint();
+  const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      typeof json?.error === 'string'
+        ? json.error
+        : `Unable to load characters from server (HTTP ${res.status}).`
+    );
+  }
+  const rows = Array.isArray(json?.characters) ? (json.characters as ServerCharacterRecord[]) : [];
+  const hydrated = await Promise.all(rows.map((row) => hydrateServerCharacter(row)));
+  return hydrated.sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+}
+
+export async function saveCharacterToServer(profile: CharacterProfile): Promise<CharacterProfile> {
+  const { url } = await getCharactersEndpoint();
+
+  const keepImage = Boolean(profile.image?.serverUrl);
+  const keepAudio = Boolean(profile.audio?.serverUrl);
+
+  const imagePayload =
+    profile.image && !keepImage
+      ? {
+          name: profile.image.name,
+          type: profile.image.type || profile.image.file.type || 'image/png',
+          dataUrl: await blobToDataUrl(profile.image.file),
+        }
+      : null;
+
+  const audioPayload =
+    profile.audio && !keepAudio
+      ? {
+          name: profile.audio.name,
+          type: profile.audio.type || profile.audio.file.type || 'audio/wav',
+          dataUrl: await blobToDataUrl(profile.audio.file),
+        }
+      : null;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'save',
+      id: profile.id,
+      name: profile.name,
+      description: profile.description,
+      createdAt: profile.createdAt,
+      updatedAt: profile.updatedAt,
+      keepImage,
+      keepAudio,
+      image: imagePayload,
+      audio: audioPayload,
+    }),
+  });
+
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.character) {
+    throw new Error(
+      typeof json?.error === 'string'
+        ? json.error
+        : `Unable to save character to server (HTTP ${res.status}).`
+    );
+  }
+
+  const saved = json.character as ServerCharacterRecord;
+  return {
+    id: saved.id,
+    name: saved.name,
+    description: saved.description || '',
+    createdAt: saved.createdAt,
+    updatedAt: saved.updatedAt,
+    image: profile.image
+      ? {
+          ...cloneLocalMedia(profile.image)!,
+          serverUrl: saved.image?.url ?? profile.image.serverUrl,
+        }
+      : null,
+    audio: profile.audio
+      ? {
+          ...cloneLocalMedia(profile.audio)!,
+          serverUrl: saved.audio?.url ?? profile.audio.serverUrl,
+        }
+      : null,
+  };
+}
+
+export async function deleteCharacterFromServer(id: string): Promise<void> {
+  const { backend, url } = await getCharactersEndpoint();
+
+  const res =
+    backend === 'php'
+      ? await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', id }),
+        })
+      : await fetch(`${url}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+  if (!res.ok) {
+    const json = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof json?.error === 'string'
+        ? json.error
+        : `Unable to delete character from server (HTTP ${res.status}).`
+    );
+  }
+}
+
+export async function loadAndSyncCharacters(): Promise<{
+  characters: CharacterProfile[];
+  migratedCount: number;
+  source: 'server' | 'local';
+  error?: string;
+}> {
+  try {
+    const serverChars = await fetchServerCharacters();
+    const serverIds = new Set(serverChars.map((c) => c.id));
+    const localLegacy = await loadCharactersFromDb();
+
+    let migratedCount = 0;
+    const merged = [...serverChars];
+
+    for (const legacy of localLegacy) {
+      if (!legacy.image && !legacy.audio) {
+        await deleteCharacterFromDb(legacy.id).catch(() => {});
+        continue;
+      }
+      if (serverIds.has(legacy.id)) {
+        // Already stored on server — clean up legacy browser copy so deletions don't resurrect it
+        await deleteCharacterFromDb(legacy.id).catch(() => {});
+        continue;
+      }
+      try {
+        const uploaded = await saveCharacterToServer(legacy);
+        merged.push(uploaded);
+        serverIds.add(uploaded.id);
+        migratedCount += 1;
+        await deleteCharacterFromDb(legacy.id).catch(() => {});
+      } catch {
+        // Leave unmigrated legacy entry for retry on next load
+      }
+    }
+
+    merged.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    return { characters: merged, migratedCount, source: 'server' };
+  } catch (err) {
+    const fallbackLocal = await loadCharactersFromDb();
+    return {
+      characters: fallbackLocal,
+      migratedCount: 0,
+      source: 'local',
+      error: err instanceof Error ? err.message : 'Unable to reach server character storage.',
+    };
+  }
+}
+
 
