@@ -28,66 +28,66 @@ export interface CameraActionPromptPreset {
  * 20 MiniMax H3 camera shot and physical action prompts ready to insert into the scene.
  */
 export const CAMERA_AND_ACTION_PROMPTS: CameraActionPromptPreset[] = [
-  // 10 Camera Shots
+  // 10 Camera Shots (pure camera movement only)
   {
     id: 'cam-push-in',
     category: 'camera',
-    label: 'Slow Push-In',
-    snippet: '[push in with slow speed] Smooth dolly move toward the subject to sharpen focus on their expression.',
+    label: 'Push In',
+    snippet: '[push in slowly] Smooth forward dolly camera movement.',
   },
   {
-    id: 'cam-pull-back',
+    id: 'cam-pull-out',
     category: 'camera',
-    label: 'Pull-Back Reveal',
-    snippet: '[pull out slowly] Camera tracks backward smoothly, revealing the surrounding environment.',
+    label: 'Pull Out',
+    snippet: '[pull out slowly] Smooth backward dolly camera movement.',
+  },
+  {
+    id: 'cam-zoom-in',
+    category: 'camera',
+    label: 'Zoom In',
+    snippet: '[zoom in slowly] Gradual optical lens zoom in.',
+  },
+  {
+    id: 'cam-zoom-out',
+    category: 'camera',
+    label: 'Zoom Out',
+    snippet: '[zoom out slowly] Gradual optical lens zoom out.',
+  },
+  {
+    id: 'cam-orbit',
+    category: 'camera',
+    label: 'Orbit',
+    snippet: '[orbit slowly] Continuous circular camera orbit.',
   },
   {
     id: 'cam-pan-right',
     category: 'camera',
-    label: 'Smooth Pan Right',
-    snippet: '[pan right with steady speed] Lateral sweep across the scene following the motion.',
+    label: 'Pan Right',
+    snippet: '[pan right] Steady horizontal camera pan to the right.',
   },
   {
     id: 'cam-truck-left',
     category: 'camera',
-    label: 'Tracking Side Shot',
-    snippet: '[truck left] Camera glides parallel beside the subject at waist height with steady framing.',
+    label: 'Truck Left',
+    snippet: '[truck left] Lateral camera tracking slide to the left.',
   },
   {
-    id: 'cam-orbit-arc',
+    id: 'cam-tilt-up',
     category: 'camera',
-    label: 'Orbiting Arc',
-    snippet: '[orbit around subject slowly] Continuous curved camera move circling partway around the character.',
+    label: 'Tilt Up',
+    snippet: '[tilt up] Smooth vertical upward camera tilt.',
   },
   {
-    id: 'cam-low-hero',
+    id: 'cam-pedestal-up',
     category: 'camera',
-    label: 'Low-Angle Hero Tilt',
-    snippet: '[pedestal down, tilt up slightly] Low camera perspective looking upward for dramatic scale.',
+    label: 'Pedestal Up',
+    snippet: '[pedestal up, tilt down] Vertical upward crane camera lift.',
   },
   {
-    id: 'cam-static-tripod',
+    id: 'cam-static',
     category: 'camera',
-    label: 'Locked Tripod Static',
-    snippet: '[static] Crisp locked-off tripod shot with zero camera shake; only the subject moves.',
-  },
-  {
-    id: 'cam-rack-focus',
-    category: 'camera',
-    label: 'Shallow Rack Focus',
-    snippet: '[static, shallow depth of field] Focus pulls cleanly from soft foreground details onto the speaker’s eyes.',
-  },
-  {
-    id: 'cam-handheld-walk',
-    category: 'camera',
-    label: 'Handheld Documentary',
-    snippet: '[handheld follow with natural micro-motion] Intimate documentary framing leading the subject forward.',
-  },
-  {
-    id: 'cam-crane-rise',
-    category: 'camera',
-    label: 'Crane Rise Overhead',
-    snippet: '[pedestal up, tilt down] Camera lifts smoothly above the subject into an elevated wide view.',
+    label: 'Static Shot',
+    snippet: '[static] Locked tripod camera with zero camera movement.',
   },
 
   // 10 Action Prompts
