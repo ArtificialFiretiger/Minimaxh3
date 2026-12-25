@@ -104,7 +104,7 @@ export interface GenerationMedia {
 export interface StatusLogEntry {
   id: string;
   timestamp: string;
-  source: 'poll' | 'submit' | 'stop' | 'latest' | 'upload' | 'system' | 'error' | 'queue';
+  source: 'poll' | 'submit' | 'stop' | 'latest' | 'upload' | 'system' | 'error' | 'queue' | 'debug';
   message: string;
 }
 

@@ -44,6 +44,7 @@ export const STORAGE_KEYS = {
   endpointUrl: 'h3studio.endpointUrl',
   endpointProvider: 'h3studio.endpointProvider',
   prunaModel: 'h3studio.prunaModel',
+  prunaDebug: 'h3studio.prunaDebug',
   jobs: 'h3studio.jobs',
   draftParams: 'h3studio.draftParams',
 } as const;

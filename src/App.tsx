@@ -129,6 +129,14 @@ function readStoredPrunaModel(): PrunaModelChoice {
   }
 }
 
+function readStoredPrunaDebug(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.prunaDebug) === '1';
+  } catch {
+    return false;
+  }
+}
+
 function readStoredJobs(): JobRecord[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.jobs);
@@ -283,6 +291,16 @@ export default function App() {
   const [isPolling, setIsPolling] = useState<boolean>(false);
   const [progress, setProgress] = useState<AiProgressPayload | null>(null);
   const [logs, setLogs] = useState<StatusLogEntry[]>([]);
+  const [prunaDebug, setPrunaDebug] = useState<boolean>(() => readStoredPrunaDebug());
+  const prunaDebugRef = useRef<boolean>(prunaDebug);
+  useEffect(() => {
+    prunaDebugRef.current = prunaDebug;
+    try {
+      localStorage.setItem(STORAGE_KEYS.prunaDebug, prunaDebug ? '1' : '0');
+    } catch {
+      // storage unavailable
+    }
+  }, [prunaDebug]);
 
   const selectedJobIdRef = useRef<string | null>(selectedJobId);
   useEffect(() => {
@@ -348,7 +366,9 @@ export default function App() {
     const trimmed = message.trim();
     if (!trimmed) return;
     if (source === 'poll' && lastLoggedMessageRef.current === trimmed) return;
-    lastLoggedMessageRef.current = trimmed;
+    if (source !== 'debug') {
+      lastLoggedMessageRef.current = trimmed;
+    }
     setLogs((prev) => [
       {
         id: makeId('log'),
@@ -356,9 +376,23 @@ export default function App() {
         source,
         message: trimmed,
       },
-      ...prev.slice(0, 149),
+      ...prev.slice(0, 199),
     ]);
   }, []);
+
+  const handleTogglePrunaDebug = useCallback(
+    (enabled: boolean) => {
+      setPrunaDebug(enabled);
+      prunaDebugRef.current = enabled;
+      appendLog(
+        'system',
+        enabled
+          ? 'Pruna AI debug mode ON — cURL requests will be logged and the final prediction request will NOT be sent (API key redacted).'
+          : 'Pruna AI debug mode OFF.'
+      );
+    },
+    [appendLog]
+  );
 
   const updateJob = useCallback((id: string, patch: Partial<JobRecord>) => {
     setJobs((prev) =>
@@ -563,7 +597,10 @@ export default function App() {
 
       try {
         if (targetProvider === 'pruna') {
-          const prunaHealth = await checkPrunaConnection();
+          const prunaHealth = await checkPrunaConnection({
+            debug: prunaDebugRef.current,
+            onDebugLog: (msg) => appendLog('debug', msg),
+          });
           setConnection({
             provider: 'pruna',
             prunaModel: targetModel,
@@ -693,7 +730,10 @@ export default function App() {
           : null);
 
       if (prunaPollId) {
-        const prunaRes = await pollPrunaPrediction(prunaPollId);
+        const prunaRes = await pollPrunaPrediction(prunaPollId, {
+          debug: prunaDebugRef.current,
+          onDebugLog: (msg) => appendLog('debug', msg),
+        });
         const elapsedSec = runStartedAtRef.current
           ? Math.max(0, Math.round((Date.now() - runStartedAtRef.current) / 1000))
           : 0;
@@ -1114,10 +1154,35 @@ export default function App() {
               setStatusMessage(msg);
               setSubmitLabel(msg.startsWith('Uploading') ? 'Uploading...' : 'Submitting...');
               appendLog('upload', msg);
+            },
+            {
+              debug: prunaDebugRef.current,
+              onDebugLog: (msg) => appendLog('debug', msg),
             }
           );
 
           mediaByJobIdRef.current.delete(jobId);
+
+          if (prunaRes.dryRun) {
+            const dryMsg = `Debug dry run (${prunaRes.model}): prediction NOT sent · ${prunaRes.uploadedImages} img, ${prunaRes.uploadedAudios} audio · inspect cURL log below.`;
+            runningJobIdRef.current = null;
+            runStartedAtRef.current = null;
+            activePrunaPredictionIdRef.current = null;
+            activeJobFinalizedRef.current = true;
+            setAutoPoll(false);
+            setStatus('stopped');
+            setStatusMessage(dryMsg);
+            updateJob(jobId, {
+              provider: 'pruna',
+              prunaModel: prunaRes.model,
+              prunaPredictionId: null,
+              status: 'stopped',
+              statusMessage: dryMsg,
+            });
+            appendLog('system', dryMsg);
+            return;
+          }
+
           activePrunaPredictionIdRef.current = prunaRes.predictionId;
           updateJob(jobId, {
             provider: 'pruna',
@@ -1606,7 +1671,10 @@ export default function App() {
         : jobsRef.current.find((j) => j.provider === 'pruna' && j.prunaPredictionId);
       if (selectedJobObj?.prunaPredictionId) {
         try {
-          const prunaRes = await pollPrunaPrediction(selectedJobObj.prunaPredictionId);
+          const prunaRes = await pollPrunaPrediction(selectedJobObj.prunaPredictionId, {
+            debug: prunaDebugRef.current,
+            onDebugLog: (msg) => appendLog('debug', msg),
+          });
           if (prunaRes.status === 'succeeded' && prunaRes.playbackUrl) {
             setVideoUrl(prunaRes.playbackUrl);
             setVideoPath(prunaRes.generationUrl || `${selectedJobObj.prunaPredictionId}.mp4`);
@@ -1884,6 +1952,9 @@ export default function App() {
                 onSelectJob={handleSelectJob}
                 onRemixJob={handleRemixJob}
                 onClearLogs={() => setLogs([])}
+                isPruna={connection.provider === 'pruna'}
+                prunaDebug={prunaDebug}
+                onTogglePrunaDebug={handleTogglePrunaDebug}
                 onToggleAutoRunQueue={handleToggleAutoRunQueue}
                 onMoveQueueItem={handleMoveQueueItem}
                 onRemoveQueueItem={handleRemoveQueueItem}
@@ -1920,6 +1991,9 @@ export default function App() {
             onSelectJob={handleSelectJob}
             onRemixJob={handleRemixJob}
             onClearLogs={() => setLogs([])}
+            isPruna={connection.provider === 'pruna'}
+            prunaDebug={prunaDebug}
+            onTogglePrunaDebug={handleTogglePrunaDebug}
             onToggleAutoRunQueue={handleToggleAutoRunQueue}
             onMoveQueueItem={handleMoveQueueItem}
             onRemoveQueueItem={handleRemoveQueueItem}
@@ -1990,6 +2064,9 @@ export default function App() {
       <EndpointModal
         open={endpointModalOpen}
         connection={connection}
+        prunaDebug={prunaDebug}
+        onTogglePrunaDebug={handleTogglePrunaDebug}
+        onDebugLog={(msg) => appendLog('debug', msg)}
         onClose={() => setEndpointModalOpen(false)}
         onSaveEndpoint={handleSaveEndpoint}
       />

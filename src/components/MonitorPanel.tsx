@@ -49,6 +49,9 @@ interface MonitorPanelProps {
   onSelectJob: (job: JobRecord) => void;
   onRemixJob: (job: JobRecord) => void;
   onClearLogs: () => void;
+  isPruna?: boolean;
+  prunaDebug: boolean;
+  onTogglePrunaDebug: (enabled: boolean) => void;
   onToggleAutoRunQueue: () => void;
   onMoveQueueItem: (jobId: string, direction: 'up' | 'down') => void;
   onRemoveQueueItem: (jobId: string) => void;
@@ -92,6 +95,9 @@ export function MonitorPanel({
   onSelectJob,
   onRemixJob,
   onClearLogs,
+  isPruna = false,
+  prunaDebug,
+  onTogglePrunaDebug,
   onToggleAutoRunQueue,
   onMoveQueueItem,
   onRemoveQueueItem,
@@ -102,6 +108,7 @@ export function MonitorPanel({
 }: MonitorPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
   const [copiedVideoUrl, setCopiedVideoUrl] = useState(false);
   const [savingToFolder, setSavingToFolder] = useState(false);
   const [capturingMode, setCapturingMode] = useState<'last' | 'current' | null>(null);
@@ -150,6 +157,18 @@ export function MonitorPanel({
       await navigator.clipboard.writeText(text);
       setCopiedLogs(true);
       window.setTimeout(() => setCopiedLogs(false), 1800);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
+  const handleCopySingleLog = async (entry: StatusLogEntry) => {
+    try {
+      await navigator.clipboard.writeText(entry.message);
+      setCopiedLogId(entry.id);
+      window.setTimeout(() => {
+        setCopiedLogId((cur) => (cur === entry.id ? null : cur));
+      }, 1500);
     } catch {
       // clipboard blocked
     }
@@ -529,8 +548,21 @@ export function MonitorPanel({
         >
           {/* Status Event Log */}
           <div className="p-4 sm:p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[#F1F3F7]">Event Log</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="text-sm font-semibold text-[#F1F3F7]">Event Log</h2>
+                {(isPruna || prunaDebug) && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[11px] text-[#9BA3B4] hover:text-[#F1F3F7]">
+                    <input
+                      type="checkbox"
+                      checked={prunaDebug}
+                      onChange={(e) => onTogglePrunaDebug(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded-sm border border-[#3B4457] bg-[#0B0D10] accent-[#E59F3D] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#E59F3D]"
+                    />
+                    <span>Debug mode (log cURL, dry run)</span>
+                  </label>
+                )}
+              </div>
               {logs.length > 0 && (
                 <div className="flex items-center gap-3 text-xs">
                   <button
@@ -554,42 +586,88 @@ export function MonitorPanel({
 
             {logs.length === 0 ? (
               <p className="text-xs text-[#6E7789] py-2">
-                No backend events recorded in this session yet.
+                {prunaDebug
+                  ? 'Pruna AI debug mode is ON. Uploads and cURL commands will be logged here, and the final prediction request will NOT be sent (API key redacted).'
+                  : 'No backend events recorded in this session yet.'}
               </p>
             ) : (
               <div
                 className={`overflow-y-auto space-y-1.5 font-mono text-[11px] leading-relaxed pr-1 ${
-                  mode === 'full' ? 'max-h-72' : 'max-h-44'
+                  mode === 'full'
+                    ? prunaDebug || logs.some((l) => l.source === 'debug')
+                      ? 'max-h-[34rem]'
+                      : 'max-h-72'
+                    : prunaDebug || logs.some((l) => l.source === 'debug')
+                      ? 'max-h-96'
+                      : 'max-h-44'
                 }`}
               >
-                {logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="grid grid-cols-[64px_1fr] gap-2 border-b border-[#1D222D] pb-1.5 last:border-b-0"
-                  >
-                    <span className="tabular-nums text-[#6E7789]">
-                      {new Date(entry.timestamp).toLocaleTimeString([], {
-                        hour12: false,
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })}
-                    </span>
-                    <span
-                      className={`break-words ${
-                        entry.source === 'error'
-                          ? 'text-[#FCA5A5]'
-                          : entry.source === 'submit'
-                            ? 'text-[#FDE6B8]'
-                            : entry.source === 'latest'
-                              ? 'text-[#86EFAC]'
-                              : 'text-[#C4CBD8]'
-                      }`}
+                {logs.map((entry) => {
+                  const timeLabel = new Date(entry.timestamp).toLocaleTimeString([], {
+                    hour12: false,
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  });
+                  if (entry.source === 'debug') {
+                    return (
+                      <div
+                        key={entry.id}
+                        className="rounded-sm border border-[#2C3649] bg-[#0B0D10] p-2 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="flex items-center gap-2 text-[#6E7789] tabular-nums">
+                            <span>{timeLabel}</span>
+                            <span className="font-semibold uppercase tracking-wider text-[#38BDF8]">
+                              cURL
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopySingleLog(entry)}
+                            className="flex items-center gap-1 text-[#9BA3B4] hover:text-[#F1F3F7] transition-colors whitespace-nowrap"
+                          >
+                            {copiedLogId === entry.id ? (
+                              <>
+                                <Check className="h-3 w-3 text-[#22C55E]" aria-hidden="true" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                Copy cURL
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="m-0 overflow-x-auto whitespace-pre-wrap break-all text-[10.5px] leading-relaxed text-[#CBD5E1]">
+                          {entry.message}
+                        </pre>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={entry.id}
+                      className="grid grid-cols-[64px_1fr] gap-2 border-b border-[#1D222D] pb-1.5 last:border-b-0"
                     >
-                      {entry.message}
-                    </span>
-                  </div>
-                ))}
+                      <span className="tabular-nums text-[#6E7789]">{timeLabel}</span>
+                      <span
+                        className={`break-words ${
+                          entry.source === 'error'
+                            ? 'text-[#FCA5A5]'
+                            : entry.source === 'submit'
+                              ? 'text-[#FDE6B8]'
+                              : entry.source === 'latest'
+                                ? 'text-[#86EFAC]'
+                                : 'text-[#C4CBD8]'
+                        }`}
+                      >
+                        {entry.message}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

@@ -52,6 +52,20 @@ export interface PrunaStartResult {
   uploadedAudios: number;
   promptMode: PrunaPromptResolution['mode'];
   inputKeys: string[];
+  dryRun?: boolean;
+}
+
+export interface PrunaDebugTrace {
+  curl: string;
+  status: number;
+  latencyMs: number;
+  response: string;
+  note?: string;
+}
+
+export interface PrunaDebugOptions {
+  debug?: boolean;
+  onDebugLog?: (message: string) => void;
 }
 
 export interface PrunaPollResult {
@@ -60,6 +74,40 @@ export interface PrunaPollResult {
   generationUrl: string | null;
   playbackUrl: string | null;
   errorMessage: string | null;
+}
+
+function formatPrunaDebugLog(label: string, json: Record<string, unknown>): string | null {
+  const raw = json._debug;
+  if (!raw || typeof raw !== 'object') return null;
+  const trace = raw as Partial<PrunaDebugTrace>;
+  if (typeof trace.curl !== 'string' || !trace.curl.trim()) return null;
+  const status = typeof trace.status === 'number' ? trace.status : 0;
+  const isDryRun = json.dryRun === true || json.status === 'dry_run';
+  const latencyMs = typeof trace.latencyMs === 'number' && trace.latencyMs > 0 ? `${trace.latencyMs}ms` : '';
+  const metaParts = [
+    label,
+    isDryRun ? 'DRY RUN — NOT SENT' : status > 0 ? `HTTP ${status}` : 'network error',
+    latencyMs,
+  ].filter(Boolean);
+  const lines = [`[${metaParts.join(' · ')}]`];
+  if (typeof trace.note === 'string' && trace.note.trim()) {
+    lines.push(`# ${trace.note.trim()}`);
+  }
+  lines.push(trace.curl.trim());
+  if (typeof trace.response === 'string' && trace.response.trim()) {
+    lines.push(`# Response:\n${trace.response.trim()}`);
+  }
+  return lines.join('\n');
+}
+
+function formatDeliveryCurlLog(generationUrl: string): string {
+  const escaped = generationUrl.replace(/'/g, "'\\''");
+  return [
+    `[Pruna Delivery GET]`,
+    `curl -L -X GET '${escaped}' \\`,
+    `  -H 'apikey: $PRUNA_API_KEY' \\`,
+    `  -o output.mp4`,
+  ].join('\n');
 }
 
 export function extractPrunaErrorMessage(
@@ -373,13 +421,23 @@ export function buildPrunaPredictionInput(
   return input;
 }
 
-export async function checkPrunaConnection(): Promise<PrunaHealthResult> {
+export async function checkPrunaConnection(
+  options?: PrunaDebugOptions
+): Promise<PrunaHealthResult> {
+  const debug = Boolean(options?.debug);
   const backend = await detectServerBackend();
-  const endpoint =
+  const baseEndpoint =
     backend === 'php' ? `${resolveRelativeUrl('api/pruna.php')}?action=health` : '/api/pruna/health';
+  const endpoint = debug
+    ? `${baseEndpoint}${baseEndpoint.includes('?') ? '&' : '?'}debug=1`
+    : baseEndpoint;
   const startedAt = Date.now();
   const res = await fetch(endpoint, { method: 'GET', cache: 'no-store' });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (debug && options?.onDebugLog) {
+    const formatted = formatPrunaDebugLog('Pruna Health', json);
+    if (formatted) options.onDebugLog(formatted);
+  }
   const latencyMs =
     typeof json.latencyMs === 'number' ? json.latencyMs : Date.now() - startedAt;
 
@@ -399,8 +457,10 @@ export async function checkPrunaConnection(): Promise<PrunaHealthResult> {
 
 export async function uploadPrunaMediaFile(
   media: LocalMediaFile,
-  backend: ServerVideoBackend
+  backend: ServerVideoBackend,
+  options?: PrunaDebugOptions & { label?: string }
 ): Promise<PrunaUploadResult> {
+  const debug = Boolean(options?.debug);
   const dataUrl = await fileToDataUrl(media.file);
   const endpoint =
     backend === 'php' ? resolveRelativeUrl('api/pruna.php') : '/api/pruna/files';
@@ -409,8 +469,8 @@ export async function uploadPrunaMediaFile(
     : media.type;
   const payload =
     backend === 'php'
-      ? { action: 'files', name: media.name, type: normalizedType, dataUrl }
-      : { name: media.name, type: normalizedType, dataUrl };
+      ? { action: 'files', name: media.name, type: normalizedType, dataUrl, ...(debug ? { debug: true } : {}) }
+      : { name: media.name, type: normalizedType, dataUrl, ...(debug ? { debug: true } : {}) };
 
   const res = await fetch(endpoint, {
     method: 'POST',
@@ -418,6 +478,13 @@ export async function uploadPrunaMediaFile(
     body: JSON.stringify(payload),
   });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (debug && options?.onDebugLog) {
+    const formatted = formatPrunaDebugLog(
+      options.label ? `Pruna Upload · ${options.label}` : `Pruna Upload · ${media.name}`,
+      json
+    );
+    if (formatted) options.onDebugLog(formatted);
+  }
   const fileUrl = typeof json.url === 'string' ? json.url.trim() : '';
   const fileId = typeof json.id === 'string' ? json.id.trim() : '';
   if (!res.ok || !fileUrl || !fileUrl.startsWith('https://api.pruna.ai/')) {
@@ -435,8 +502,11 @@ export async function startPrunaGeneration(
   params: GenerationParams,
   media: GenerationMedia,
   modelChoice: PrunaModelChoice,
-  onStage?: (msg: string) => void
+  onStage?: (msg: string) => void,
+  debugOptions?: PrunaDebugOptions
 ): Promise<PrunaStartResult> {
+  const debug = Boolean(debugOptions?.debug);
+  const onDebugLog = debugOptions?.onDebugLog;
   const backend = await detectServerBackend();
   const selection = resolvePrunaModelSelection(modelChoice, media);
   const model = selection.model;
@@ -501,13 +571,21 @@ export async function startPrunaGeneration(
 
   if (media.startFrame) {
     onStage?.(`Uploading start frame (${media.startFrame.name}) to Pruna...`);
-    const uploaded = await uploadPrunaMediaFile(media.startFrame, backend);
+    const uploaded = await uploadPrunaMediaFile(media.startFrame, backend, {
+      debug,
+      onDebugLog,
+      label: `Start frame (${media.startFrame.name})`,
+    });
     startFrameUrl = uploaded.url;
     onStage?.(`Uploaded start frame (${media.startFrame.name}) → file ${uploaded.id}`);
   }
   if (media.endFrame && model !== 'p-video-2') {
     onStage?.(`Uploading end frame (${media.endFrame.name}) to Pruna...`);
-    const uploaded = await uploadPrunaMediaFile(media.endFrame, backend);
+    const uploaded = await uploadPrunaMediaFile(media.endFrame, backend, {
+      debug,
+      onDebugLog,
+      label: `End frame (${media.endFrame.name})`,
+    });
     endFrameUrl = uploaded.url;
     onStage?.(`Uploaded end frame (${media.endFrame.name}) → file ${uploaded.id}`);
   }
@@ -517,7 +595,11 @@ export async function startPrunaGeneration(
       const refFile = media.references[i];
       if (!refFile) continue;
       onStage?.(`Uploading Ref ${i + 1} (${refFile.name}) to Pruna...`);
-      const uploaded = await uploadPrunaMediaFile(refFile, backend);
+      const uploaded = await uploadPrunaMediaFile(refFile, backend, {
+        debug,
+        onDebugLog,
+        label: `Ref ${i + 1} (${refFile.name})`,
+      });
       refUrls.push(uploaded.url);
       onStage?.(`Uploaded Ref ${i + 1} (${refFile.name}) → file ${uploaded.id}`);
     }
@@ -536,7 +618,11 @@ export async function startPrunaGeneration(
       onStage?.(
         `Uploading <Audio ${idx + 1}> (Voice ${voiceItem.slot + 1}: ${voiceItem.media.name}, ${voiceItem.media.type}, ${durLabel}) to Pruna...`
       );
-      const uploaded = await uploadPrunaMediaFile(voiceItem.media, backend);
+      const uploaded = await uploadPrunaMediaFile(voiceItem.media, backend, {
+        debug,
+        onDebugLog,
+        label: `<Audio ${idx + 1}> (${voiceItem.media.name}, ${durLabel})`,
+      });
       voiceUrls.push(uploaded.url);
       uploadedAudioSummary.push(`<Audio ${idx + 1}>=${uploaded.id}`);
       onStage?.(`Uploaded <Audio ${idx + 1}> (${voiceItem.media.name}) → file ${uploaded.id}`);
@@ -559,13 +645,17 @@ export async function startPrunaGeneration(
   const inputKeys = Object.keys(input);
 
   onStage?.(
-    `Submitting ${model} with H3 prompt (${uploadedImages} image${uploadedImages === 1 ? '' : 's'}, ${uploadedAudios} voice${uploadedAudios === 1 ? '' : 's'}, fields: ${inputKeys.join(', ')})...`
+    debug
+      ? `Debug dry run: building ${model} prediction cURL (${uploadedImages} image${uploadedImages === 1 ? '' : 's'}, ${uploadedAudios} voice${uploadedAudios === 1 ? '' : 's'}, fields: ${inputKeys.join(', ')}) — NOT sending...`
+      : `Submitting ${model} with H3 prompt (${uploadedImages} image${uploadedImages === 1 ? '' : 's'}, ${uploadedAudios} voice${uploadedAudios === 1 ? '' : 's'}, fields: ${inputKeys.join(', ')})...`
   );
 
   const endpoint =
     backend === 'php' ? resolveRelativeUrl('api/pruna.php') : '/api/pruna/predictions';
   const bodyPayload =
-    backend === 'php' ? { action: 'predictions', model, input } : { model, input };
+    backend === 'php'
+      ? { action: 'predictions', model, input, ...(debug ? { debug: true } : {}) }
+      : { model, input, ...(debug ? { debug: true } : {}) };
 
   const res = await fetch(endpoint, {
     method: 'POST',
@@ -573,10 +663,33 @@ export async function startPrunaGeneration(
     body: JSON.stringify(bodyPayload),
   });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const isDryRun = debug && (json.dryRun === true || json.status === 'dry_run');
+  if (debug && onDebugLog) {
+    const formatted = formatPrunaDebugLog(
+      isDryRun ? `Pruna Prediction · ${model}` : `Pruna Prediction · ${model}`,
+      json
+    );
+    if (formatted) onDebugLog(formatted);
+  }
   if (!res.ok) {
     throw new Error(
       extractPrunaErrorMessage(json, `Pruna prediction request failed (HTTP ${res.status}).`)
     );
+  }
+
+  if (isDryRun) {
+    return {
+      predictionId: '',
+      model,
+      status: 'dry_run',
+      generationUrl: null,
+      playbackUrl: null,
+      uploadedImages,
+      uploadedAudios,
+      promptMode: promptRes.mode,
+      inputKeys,
+      dryRun: true,
+    };
   }
 
   const predictionId = typeof json.id === 'string' ? json.id : '';
@@ -586,6 +699,9 @@ export async function startPrunaGeneration(
 
   if (!predictionId) {
     throw new Error('Pruna API did not return a prediction ID.');
+  }
+  if (debug && onDebugLog && generationUrl) {
+    onDebugLog(formatDeliveryCurlLog(generationUrl));
   }
 
   return {
@@ -601,17 +717,28 @@ export async function startPrunaGeneration(
   };
 }
 
-export async function pollPrunaPrediction(predictionId: string): Promise<PrunaPollResult> {
+export async function pollPrunaPrediction(
+  predictionId: string,
+  options?: PrunaDebugOptions
+): Promise<PrunaPollResult> {
+  const debug = Boolean(options?.debug);
   const backend = await detectServerBackend();
-  const endpoint =
+  const baseEndpoint =
     backend === 'php'
       ? `${resolveRelativeUrl('api/pruna.php')}?action=status&id=${encodeURIComponent(
           predictionId
         )}`
       : `/api/pruna/status/${encodeURIComponent(predictionId)}`;
+  const endpoint = debug
+    ? `${baseEndpoint}${baseEndpoint.includes('?') ? '&' : '?'}debug=1`
+    : baseEndpoint;
 
   const res = await fetch(endpoint, { method: 'GET', cache: 'no-store' });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (debug && options?.onDebugLog) {
+    const formatted = formatPrunaDebugLog(`Pruna Poll · ${predictionId}`, json);
+    if (formatted) options.onDebugLog(formatted);
+  }
   if (!res.ok) {
     throw new Error(
       extractPrunaErrorMessage(json, `Pruna status poll failed (HTTP ${res.status}).`)
@@ -633,6 +760,9 @@ export async function pollPrunaPrediction(predictionId: string): Promise<PrunaPo
     generationUrl = json.generation_url;
   } else if (typeof json.output === 'string' && json.output.startsWith('http')) {
     generationUrl = json.output;
+  }
+  if (debug && options?.onDebugLog && generationUrl && status === 'succeeded') {
+    options.onDebugLog(formatDeliveryCurlLog(generationUrl));
   }
 
   const errorMessage =

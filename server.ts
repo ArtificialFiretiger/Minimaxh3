@@ -1380,7 +1380,56 @@ async function startServer() {
     res.json({ deleted: id });
   });
 
-  app.get(['/api/pruna/health', '/h3minimax/api/pruna/health'], async (_req, res) => {
+  function shellQuoteForCurl(value: string): string {
+    return `'${value.replace(/'/g, "'\\''")}'`;
+  }
+
+  function isTruthyDebugFlag(val: unknown): boolean {
+    return val === true || val === 1 || val === '1' || val === 'true';
+  }
+
+  function sanitizeDebugResponseBody(json: Record<string, unknown>): string {
+    try {
+      const serialized = JSON.stringify(json, null, 2);
+      return serialized.length > 4000 ? `${serialized.slice(0, 4000)}\n... [truncated]` : serialized;
+    } catch {
+      return '{}';
+    }
+  }
+
+  function buildPrunaDebugTrace(opts: {
+    curl: string;
+    status: number;
+    latencyMs: number;
+    response?: Record<string, unknown>;
+    note?: string;
+  }): {
+    curl: string;
+    status: number;
+    latencyMs: number;
+    response: string;
+    note?: string;
+  } {
+    const out: {
+      curl: string;
+      status: number;
+      latencyMs: number;
+      response: string;
+      note?: string;
+    } = {
+      curl: opts.curl,
+      status: opts.status,
+      latencyMs: opts.latencyMs,
+      response: opts.response ? sanitizeDebugResponseBody(opts.response) : '',
+    };
+    if (opts.note) {
+      out.note = opts.note;
+    }
+    return out;
+  }
+
+  app.get(['/api/pruna/health', '/h3minimax/api/pruna/health'], async (req, res) => {
+    const debug = isTruthyDebugFlag(req.query.debug);
     const apiKey = getPrunaApiKey();
     if (!apiKey) {
       res.json({
@@ -1390,11 +1439,17 @@ async function startServer() {
       });
       return;
     }
+    const targetUrl = `${PRUNA_BASE_URL}/v1/predictions/status/health-probe-check`;
+    const debugCurl = [
+      `curl -X GET ${shellQuoteForCurl(targetUrl)}`,
+      `  -H 'apikey: $PRUNA_API_KEY'`,
+      `  -H 'Accept: application/json'`,
+    ].join(' \\\n');
     const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/predictions/status/health-probe-check`, {
+      const upstream = await fetch(targetUrl, {
         method: 'GET',
         signal: controller.signal,
         headers: {
@@ -1403,12 +1458,25 @@ async function startServer() {
         },
       });
       const latencyMs = Date.now() - startedAt;
+      const bodyJson = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      const _debug = debug
+        ? buildPrunaDebugTrace({
+            curl: debugCurl,
+            status: upstream.status,
+            latencyMs,
+            response: bodyJson,
+          })
+        : undefined;
+      if (debug) {
+        console.log(`[pruna/debug] GET health -> HTTP ${upstream.status} (${latencyMs}ms)`);
+      }
       if (upstream.status === 401 || upstream.status === 403) {
         res.status(401).json({
           ok: false,
           configured: true,
           latencyMs,
           error: `Pruna API rejected PRUNA_API_KEY (HTTP ${upstream.status}).`,
+          ...(_debug ? { _debug } : {}),
         });
         return;
       }
@@ -1418,12 +1486,25 @@ async function startServer() {
         configured: true,
         latencyMs,
         status: upstream.status,
+        ...(_debug ? { _debug } : {}),
       });
     } catch (err) {
+      const latencyMs = Date.now() - startedAt;
+      const msg = err instanceof Error ? err.message : 'Unable to reach api.pruna.ai.';
       res.status(502).json({
         ok: false,
         configured: true,
-        error: err instanceof Error ? err.message : 'Unable to reach api.pruna.ai.',
+        error: msg,
+        ...(debug
+          ? {
+              _debug: buildPrunaDebugTrace({
+                curl: debugCurl,
+                status: 0,
+                latencyMs,
+                response: { error: msg },
+              }),
+            }
+          : {}),
       });
     } finally {
       clearTimeout(timer);
@@ -1585,6 +1666,16 @@ async function startServer() {
       return;
     }
 
+    const debug = isTruthyDebugFlag(body?.debug);
+    const originalMime = (match[1] || '').trim().toLowerCase() || 'unspecified';
+    const debugCurl = [
+      `curl -X POST ${shellQuoteForCurl(`${PRUNA_BASE_URL}/v1/files`)}`,
+      `  -H 'apikey: $PRUNA_API_KEY'`,
+      `  -F ${shellQuoteForCurl(`content=@${rawName};type=${mime}`)}`,
+    ].join(' \\\n');
+    const debugNote = `size=${buf.length} bytes, sentMime=${mime}, dataUrlMime=${originalMime}`;
+
+    const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 90000);
     try {
@@ -1598,13 +1689,26 @@ async function startServer() {
         },
         body: form,
       });
+      const latencyMs = Date.now() - startedAt;
       const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      const _debug = debug
+        ? buildPrunaDebugTrace({
+            curl: debugCurl,
+            status: upstream.status,
+            latencyMs,
+            response: json,
+            note: debugNote,
+          })
+        : undefined;
+      if (debug) {
+        console.log(`[pruna/debug] POST /v1/files (${rawName}, ${mime}, ${buf.length}B) -> HTTP ${upstream.status} (${latencyMs}ms)`);
+      }
       if (!upstream.ok) {
         const msg = extractPrunaUpstreamError(
           json,
           `Pruna file upload failed (HTTP ${upstream.status}).`
         );
-        res.status(upstream.status).json({ ...json, error: msg });
+        res.status(upstream.status).json({ ...json, error: msg, ...(_debug ? { _debug } : {}) });
         return;
       }
       const urls = json.urls && typeof json.urls === 'object' ? (json.urls as Record<string, unknown>) : {};
@@ -1614,13 +1718,31 @@ async function startServer() {
         (typeof json.url === 'string' && json.url) ||
         (fileId ? `${PRUNA_BASE_URL}/v1/files/${fileId}` : '');
       if (!fileUrl || !isStrictPrunaFileUrl(fileUrl)) {
-        res.status(502).json({ error: 'Pruna /v1/files response did not include a valid file URL.' });
+        res.status(502).json({
+          error: 'Pruna /v1/files response did not include a valid file URL.',
+          ...(_debug ? { _debug } : {}),
+        });
         return;
       }
       console.log(`[pruna/files] uploaded ${mime} (${buf.length} B) -> ${fileId || 'ok'}`);
-      res.json({ id: fileId, url: fileUrl, raw: json });
+      res.json({ id: fileId, url: fileUrl, raw: json, ...(_debug ? { _debug } : {}) });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Pruna upload failed.' });
+      const latencyMs = Date.now() - startedAt;
+      const msg = err instanceof Error ? err.message : 'Pruna upload failed.';
+      res.status(502).json({
+        error: msg,
+        ...(debug
+          ? {
+              _debug: buildPrunaDebugTrace({
+                curl: debugCurl,
+                status: 0,
+                latencyMs,
+                response: { error: msg },
+                note: debugNote,
+              }),
+            }
+          : {}),
+      });
     } finally {
       clearTimeout(timer);
     }
@@ -1668,6 +1790,40 @@ async function startServer() {
       `[pruna/predictions] model=${model} keys=${Object.keys(input).join(',')} images=${imageCount} keyframes=${keyframeCount} audios=${audioCount} upsampler=${String(input.prompt_upsampler ?? 'default')}`
     );
 
+    const debug = isTruthyDebugFlag(body?.debug);
+    const requestBodyStr = JSON.stringify({ input });
+    const debugCurl = [
+      `curl -X POST ${shellQuoteForCurl(`${PRUNA_BASE_URL}/v1/predictions`)}`,
+      `  -H 'apikey: $PRUNA_API_KEY'`,
+      `  -H ${shellQuoteForCurl(`Model: ${model}`)}`,
+      `  -H 'Content-Type: application/json'`,
+      `  -H 'Accept: application/json'`,
+      `  -d ${shellQuoteForCurl(JSON.stringify({ input }, null, 2))}`,
+    ].join(' \\\n');
+    const debugNote = `model=${model}, images=${imageCount}, keyframes=${keyframeCount}, audios=${audioCount}, upsampler=${String(input.prompt_upsampler ?? 'default')}`;
+
+    if (debug) {
+      console.log(`[pruna/debug] DRY RUN POST /v1/predictions (${model}) — request NOT sent`);
+      res.status(200).json({
+        dryRun: true,
+        status: 'dry_run',
+        model,
+        message: 'Debug mode enabled — prediction request was NOT sent to Pruna AI.',
+        _debug: buildPrunaDebugTrace({
+          curl: debugCurl,
+          status: 0,
+          latencyMs: 0,
+          response: {
+            dryRun: true,
+            message: 'Debug mode enabled — prediction request was NOT sent to Pruna AI.',
+          },
+          note: `DRY RUN (NOT SENT) · ${debugNote}`,
+        }),
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
@@ -1680,21 +1836,47 @@ async function startServer() {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ input }),
+        body: requestBodyStr,
       });
+      const latencyMs = Date.now() - startedAt;
       const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      const _debug = debug
+        ? buildPrunaDebugTrace({
+            curl: debugCurl,
+            status: upstream.status,
+            latencyMs,
+            response: json,
+            note: debugNote,
+          })
+        : undefined;
+      if (debug) {
+        console.log(`[pruna/debug] POST /v1/predictions (${model}) -> HTTP ${upstream.status} (${latencyMs}ms)`);
+      }
       if (!upstream.ok) {
         const msg = extractPrunaUpstreamError(
           json,
           `Pruna prediction request failed (HTTP ${upstream.status}).`
         );
-        res.status(upstream.status).json({ ...json, error: msg });
+        res.status(upstream.status).json({ ...json, error: msg, ...(_debug ? { _debug } : {}) });
         return;
       }
-      res.status(upstream.status).json(json);
+      res.status(upstream.status).json({ ...json, ...(_debug ? { _debug } : {}) });
     } catch (err) {
+      const latencyMs = Date.now() - startedAt;
+      const msg = err instanceof Error ? err.message : 'Unable to create Pruna prediction.';
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to create Pruna prediction.',
+        error: msg,
+        ...(debug
+          ? {
+              _debug: buildPrunaDebugTrace({
+                curl: debugCurl,
+                status: 0,
+                latencyMs,
+                response: { error: msg },
+                note: debugNote,
+              }),
+            }
+          : {}),
       });
     } finally {
       clearTimeout(timer);
@@ -1702,6 +1884,7 @@ async function startServer() {
   });
 
   app.get(['/api/pruna/status/:id', '/h3minimax/api/pruna/status/:id'], async (req, res) => {
+    const debug = isTruthyDebugFlag(req.query.debug);
     const apiKey = getPrunaApiKey();
     if (!apiKey) {
       res.status(500).json({ error: 'PRUNA_API_KEY is not configured on the server.' });
@@ -1713,10 +1896,17 @@ async function startServer() {
       return;
     }
 
+    const targetUrl = `${PRUNA_BASE_URL}/v1/predictions/status/${encodeURIComponent(id)}`;
+    const debugCurl = [
+      `curl -X GET ${shellQuoteForCurl(targetUrl)}`,
+      `  -H 'apikey: $PRUNA_API_KEY'`,
+      `  -H 'Accept: application/json'`,
+    ].join(' \\\n');
+    const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
     try {
-      const upstream = await fetch(`${PRUNA_BASE_URL}/v1/predictions/status/${encodeURIComponent(id)}`, {
+      const upstream = await fetch(targetUrl, {
         method: 'GET',
         signal: controller.signal,
         headers: {
@@ -1724,11 +1914,35 @@ async function startServer() {
           Accept: 'application/json',
         },
       });
+      const latencyMs = Date.now() - startedAt;
       const json = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
-      res.status(upstream.status).json(json);
+      const _debug = debug
+        ? buildPrunaDebugTrace({
+            curl: debugCurl,
+            status: upstream.status,
+            latencyMs,
+            response: json,
+          })
+        : undefined;
+      if (debug) {
+        console.log(`[pruna/debug] GET /v1/predictions/status/${id} -> HTTP ${upstream.status} (${latencyMs}ms)`);
+      }
+      res.status(upstream.status).json({ ...json, ...(_debug ? { _debug } : {}) });
     } catch (err) {
+      const latencyMs = Date.now() - startedAt;
+      const msg = err instanceof Error ? err.message : 'Unable to poll Pruna prediction status.';
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to poll Pruna prediction status.',
+        error: msg,
+        ...(debug
+          ? {
+              _debug: buildPrunaDebugTrace({
+                curl: debugCurl,
+                status: 0,
+                latencyMs,
+                response: { error: msg },
+              }),
+            }
+          : {}),
       });
     } finally {
       clearTimeout(timer);

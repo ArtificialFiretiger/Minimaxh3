@@ -12,6 +12,9 @@ import { checkPrunaConnection } from '../lib/prunaClient';
 interface EndpointModalProps {
   open: boolean;
   connection: ConnectionInfo;
+  prunaDebug: boolean;
+  onTogglePrunaDebug: (enabled: boolean) => void;
+  onDebugLog?: (message: string) => void;
   onClose: () => void;
   onSaveEndpoint: (config: {
     provider: ApiProvider;
@@ -23,6 +26,9 @@ interface EndpointModalProps {
 export function EndpointModal({
   open,
   connection,
+  prunaDebug,
+  onTogglePrunaDebug,
+  onDebugLog,
   onClose,
   onSaveEndpoint,
 }: EndpointModalProps) {
@@ -60,7 +66,10 @@ export function EndpointModal({
     setTestResult(null);
     try {
       if (draftProvider === 'pruna') {
-        const res = await checkPrunaConnection();
+        const res = await checkPrunaConnection({
+          debug: prunaDebug,
+          onDebugLog,
+        });
         setTestResult({
           ok: true,
           message: `Connected to Pruna AI (api.pruna.ai) in ${res.latencyMs} ms · Server API key verified.`,
@@ -224,6 +233,21 @@ export function EndpointModal({
                   {selectedModelMeta.description}
                 </p>
               </div>
+
+              <label className="flex items-start gap-2.5 rounded-md border border-[#222732] bg-[#0B0D10] px-3 py-2.5 cursor-pointer select-none hover:border-[#313847]">
+                <input
+                  type="checkbox"
+                  checked={prunaDebug}
+                  onChange={(e) => onTogglePrunaDebug(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded-sm border border-[#3B4457] bg-[#12151B] accent-[#E59F3D] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#E59F3D]"
+                />
+                <span className="text-xs leading-relaxed">
+                  <span className="block font-medium text-[#F1F3F7]">Debug mode (log cURL, dry run)</span>
+                  <span className="block text-[11px] text-[#6E7789]">
+                    Logs every Pruna request as a copy-pasteable cURL command in the Event Log and <strong className="font-semibold text-[#C4CBD8]">skips sending the final prediction request</strong> (uploads still run so real file URLs appear). The server API key is always redacted as <span className="font-mono text-[#9BA3B4]">$PRUNA_API_KEY</span>.
+                  </span>
+                </span>
+              </label>
 
               <div className="flex items-start gap-2 rounded-md border border-[#222732] bg-[#0B0D10] px-3 py-2.5 text-[11px] text-[#9BA3B4]">
                 <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#E59F3D]" aria-hidden="true" />

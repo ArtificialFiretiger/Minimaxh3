@@ -257,10 +257,40 @@ function curlJsonRequest(string $method, string $url, array $headers, ?string $b
     ];
 }
 
+function shellQuoteForCurl(string $value): string {
+    return "'" . str_replace("'", "'\\''", $value) . "'";
+}
+
+function isTruthyDebugFlag(mixed $val): bool {
+    return $val === true || $val === 1 || $val === '1' || $val === 'true';
+}
+
+function buildPrunaDebugTrace(string $curl, int $status, int $latencyMs, mixed $response, ?string $note = null): array {
+    $serialized = '';
+    if ($response !== null) {
+        $encoded = json_encode($response, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        $serialized = is_string($encoded) ? $encoded : '';
+        if (strlen($serialized) > 4000) {
+            $serialized = substr($serialized, 0, 4000) . "\n... [truncated]";
+        }
+    }
+    $trace = [
+        'curl' => $curl,
+        'status' => $status,
+        'latencyMs' => $latencyMs,
+        'response' => $serialized,
+    ];
+    if ($note !== null && $note !== '') {
+        $trace['note'] = $note;
+    }
+    return $trace;
+}
+
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
 if ($method === 'GET') {
     $action = (string)($_GET['action'] ?? 'health');
+    $debug = isTruthyDebugFlag($_GET['debug'] ?? null);
 
     if ($action === 'health') {
         $apiKey = getPrunaApiKey();
@@ -271,37 +301,56 @@ if ($method === 'GET') {
                 'error' => 'PRUNA_API_KEY is not configured on the server (.env or host environment).',
             ]);
         }
+        $targetUrl = H3_PRUNA_BASE . '/v1/predictions/status/health-probe-check';
+        $debugCurl = "curl -X GET " . shellQuoteForCurl($targetUrl) . " \\\n  -H 'apikey: \$PRUNA_API_KEY' \\\n  -H 'Accept: application/json'";
         $started = microtime(true);
         try {
             $resp = curlJsonRequest(
                 'GET',
-                H3_PRUNA_BASE . '/v1/predictions/status/health-probe-check',
+                $targetUrl,
                 ['apikey: ' . $apiKey, 'Accept: application/json'],
                 null,
                 12
             );
             $latencyMs = (int)round((microtime(true) - $started) * 1000);
             $code = $resp['status'];
+            $debugTrace = $debug ? buildPrunaDebugTrace($debugCurl, $code, $latencyMs, $resp['json']) : null;
+            if ($debug) {
+                error_log("[pruna/debug] GET health -> HTTP {$code} ({$latencyMs}ms)");
+            }
             if ($code === 401 || $code === 403) {
-                jsonResponse(401, [
+                $out = [
                     'ok' => false,
                     'configured' => true,
                     'latencyMs' => $latencyMs,
                     'error' => "Pruna API rejected PRUNA_API_KEY (HTTP {$code}).",
-                ]);
+                ];
+                if ($debugTrace !== null) {
+                    $out['_debug'] = $debugTrace;
+                }
+                jsonResponse(401, $out);
             }
-            jsonResponse(200, [
+            $out = [
                 'ok' => $code > 0 && $code < 500,
                 'configured' => true,
                 'latencyMs' => $latencyMs,
                 'status' => $code,
-            ]);
+            ];
+            if ($debugTrace !== null) {
+                $out['_debug'] = $debugTrace;
+            }
+            jsonResponse(200, $out);
         } catch (Throwable $e) {
-            jsonResponse(502, [
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
+            $out = [
                 'ok' => false,
                 'configured' => true,
                 'error' => $e->getMessage(),
-            ]);
+            ];
+            if ($debug) {
+                $out['_debug'] = buildPrunaDebugTrace($debugCurl, 0, $latencyMs, ['error' => $e->getMessage()]);
+            }
+            jsonResponse(502, $out);
         }
     }
 
@@ -314,17 +363,31 @@ if ($method === 'GET') {
         if (!preg_match('/^[a-zA-Z0-9_-]{4,120}$/', $id)) {
             jsonResponse(400, ['error' => 'Invalid prediction ID.']);
         }
+        $targetUrl = H3_PRUNA_BASE . '/v1/predictions/status/' . rawurlencode($id);
+        $debugCurl = "curl -X GET " . shellQuoteForCurl($targetUrl) . " \\\n  -H 'apikey: \$PRUNA_API_KEY' \\\n  -H 'Accept: application/json'";
+        $started = microtime(true);
         try {
             $resp = curlJsonRequest(
                 'GET',
-                H3_PRUNA_BASE . '/v1/predictions/status/' . rawurlencode($id),
+                $targetUrl,
                 ['apikey: ' . $apiKey, 'Accept: application/json'],
                 null,
                 20
             );
-            jsonResponse($resp['status'] > 0 ? $resp['status'] : 502, $resp['json']);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
+            $payload = $resp['json'];
+            if ($debug) {
+                $payload['_debug'] = buildPrunaDebugTrace($debugCurl, $resp['status'], $latencyMs, $resp['json']);
+                error_log("[pruna/debug] GET /v1/predictions/status/{$id} -> HTTP {$resp['status']} ({$latencyMs}ms)");
+            }
+            jsonResponse($resp['status'] > 0 ? $resp['status'] : 502, $payload);
         } catch (Throwable $e) {
-            jsonResponse(502, ['error' => $e->getMessage()]);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
+            $out = ['error' => $e->getMessage()];
+            if ($debug) {
+                $out['_debug'] = buildPrunaDebugTrace($debugCurl, 0, $latencyMs, ['error' => $e->getMessage()]);
+            }
+            jsonResponse(502, $out);
         }
     }
 
@@ -586,6 +649,12 @@ if ($method === 'POST') {
         }
         file_put_contents($tmpFile, $binary);
 
+        $debug = isTruthyDebugFlag($body['debug'] ?? null);
+        $originalMime = trim($m[1]) !== '' ? strtolower(trim($m[1])) : 'unspecified';
+        $debugCurl = "curl -X POST " . shellQuoteForCurl(H3_PRUNA_BASE . '/v1/files') . " \\\n  -H 'apikey: \$PRUNA_API_KEY' \\\n  -F " . shellQuoteForCurl("content=@{$fileName};type={$mime}");
+        $debugNote = 'size=' . strlen($binary) . " bytes, sentMime={$mime}, dataUrlMime={$originalMime}";
+        $started = microtime(true);
+
         try {
             $ch = curl_init(H3_PRUNA_BASE . '/v1/files');
             $cfile = new CURLFile($tmpFile, $mime, $fileName);
@@ -602,6 +671,7 @@ if ($method === 'POST') {
             $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $err = curl_error($ch);
             curl_close($ch);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
 
             if ($raw === false) {
                 throw new RuntimeException($err !== '' ? $err : 'Pruna file upload failed.');
@@ -610,9 +680,17 @@ if ($method === 'POST') {
             if (!is_array($json)) {
                 $json = ['raw' => (string)$raw];
             }
+            $debugTrace = $debug ? buildPrunaDebugTrace($debugCurl, $code, $latencyMs, $json, $debugNote) : null;
+            if ($debug) {
+                error_log("[pruna/debug] POST /v1/files ({$fileName}, {$mime}, " . strlen($binary) . "B) -> HTTP {$code} ({$latencyMs}ms)");
+            }
             if ($code < 200 || $code >= 300) {
                 $msg = $extractPrunaError($json, "Pruna file upload failed (HTTP {$code}).");
-                jsonResponse($code > 0 ? $code : 502, array_merge($json, ['error' => $msg]));
+                $out = array_merge($json, ['error' => $msg]);
+                if ($debugTrace !== null) {
+                    $out['_debug'] = $debugTrace;
+                }
+                jsonResponse($code > 0 ? $code : 502, $out);
             }
             $urls = is_array($json['urls'] ?? null) ? $json['urls'] : [];
             $fileId = is_string($json['id'] ?? null) ? $json['id'] : '';
@@ -621,18 +699,32 @@ if ($method === 'POST') {
                 (is_string($json['url'] ?? null) && $json['url'] !== '' ? $json['url'] : '') ?:
                 ($fileId !== '' ? H3_PRUNA_BASE . '/v1/files/' . $fileId : '');
             if ($fileUrl === '' || !isStrictPrunaFileUrl($fileUrl)) {
-                jsonResponse(502, ['error' => 'Pruna /v1/files response did not include a valid file URL.']);
+                $out = ['error' => 'Pruna /v1/files response did not include a valid file URL.'];
+                if ($debugTrace !== null) {
+                    $out['_debug'] = $debugTrace;
+                }
+                jsonResponse(502, $out);
             }
             error_log("[pruna/files] uploaded {$mime} (" . strlen($binary) . ' B) -> ' . ($fileId !== '' ? $fileId : 'ok'));
-            jsonResponse(200, ['id' => $fileId, 'url' => $fileUrl, 'raw' => $json]);
+            $out = ['id' => $fileId, 'url' => $fileUrl, 'raw' => $json];
+            if ($debugTrace !== null) {
+                $out['_debug'] = $debugTrace;
+            }
+            jsonResponse(200, $out);
         } catch (Throwable $e) {
-            jsonResponse(502, ['error' => $e->getMessage()]);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
+            $out = ['error' => $e->getMessage()];
+            if ($debug) {
+                $out['_debug'] = buildPrunaDebugTrace($debugCurl, 0, $latencyMs, ['error' => $e->getMessage()], $debugNote);
+            }
+            jsonResponse(502, $out);
         } finally {
             @unlink($tmpFile);
         }
     }
 
     if ($action === 'predictions') {
+        $debug = isTruthyDebugFlag($body['debug'] ?? null);
         $model = trim((string)($body['model'] ?? ''));
         $input = $body['input'] ?? null;
         if (!in_array($model, H3_PRUNA_ALLOWED_MODELS, true)) {
@@ -650,6 +742,29 @@ if ($method === 'POST') {
         $kfCount = (!empty($input['first_frame_image']) ? 1 : 0) + (!empty($input['last_frame_image']) ? 1 : 0);
         $upsampler = (string)($input['prompt_upsampler'] ?? 'default');
         error_log("[pruna/predictions] model={$model} keys=" . implode(',', array_keys($input)) . " images={$imgCount} keyframes={$kfCount} audios={$audCount} upsampler={$upsampler}");
+        $prettyPayload = json_encode(['input' => $input], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) ?: '{}';
+        $debugCurl = "curl -X POST " . shellQuoteForCurl(H3_PRUNA_BASE . '/v1/predictions') . " \\\n  -H 'apikey: \$PRUNA_API_KEY' \\\n  -H " . shellQuoteForCurl("Model: {$model}") . " \\\n  -H 'Content-Type: application/json' \\\n  -H 'Accept: application/json' \\\n  -d " . shellQuoteForCurl($prettyPayload);
+        $debugNote = "model={$model}, images={$imgCount}, keyframes={$kfCount}, audios={$audCount}, upsampler={$upsampler}";
+        if ($debug) {
+            error_log("[pruna/debug] DRY RUN POST /v1/predictions ({$model}) — request NOT sent");
+            jsonResponse(200, [
+                'dryRun' => true,
+                'status' => 'dry_run',
+                'model' => $model,
+                'message' => 'Debug mode enabled — prediction request was NOT sent to Pruna AI.',
+                '_debug' => buildPrunaDebugTrace(
+                    $debugCurl,
+                    0,
+                    0,
+                    [
+                        'dryRun' => true,
+                        'message' => 'Debug mode enabled — prediction request was NOT sent to Pruna AI.',
+                    ],
+                    "DRY RUN (NOT SENT) · {$debugNote}"
+                ),
+            ]);
+        }
+        $started = microtime(true);
         try {
             $resp = curlJsonRequest(
                 'POST',
@@ -663,8 +778,13 @@ if ($method === 'POST') {
                 json_encode(['input' => $input], JSON_UNESCAPED_SLASHES),
                 30
             );
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
             $code = $resp['status'] > 0 ? $resp['status'] : 502;
             $payload = $resp['json'];
+            if ($debug) {
+                $payload['_debug'] = buildPrunaDebugTrace($debugCurl, $code, $latencyMs, $resp['json'], $debugNote);
+                error_log("[pruna/debug] POST /v1/predictions ({$model}) -> HTTP {$code} ({$latencyMs}ms)");
+            }
             if ($code >= 400) {
                 $payload['error'] = $extractPrunaError(
                     $payload,
@@ -673,7 +793,12 @@ if ($method === 'POST') {
             }
             jsonResponse($code, $payload);
         } catch (Throwable $e) {
-            jsonResponse(502, ['error' => $e->getMessage()]);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
+            $out = ['error' => $e->getMessage()];
+            if ($debug) {
+                $out['_debug'] = buildPrunaDebugTrace($debugCurl, 0, $latencyMs, ['error' => $e->getMessage()], $debugNote);
+            }
+            jsonResponse(502, $out);
         }
     }
 
