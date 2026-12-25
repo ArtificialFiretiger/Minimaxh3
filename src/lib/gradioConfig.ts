@@ -215,6 +215,9 @@ export const DEFAULT_PARAMS: GenerationParams = {
   customLoraStrength: 1,
   autoTriggerWords: true,
   customSteps: 0,
+  dialogueLines: [],
+  finalPrompt: '',
+  finalPromptEdited: false,
 };
 
 export function getDisplayLabel(value: string): string {

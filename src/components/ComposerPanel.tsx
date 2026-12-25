@@ -1,24 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Camera,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
   Dices,
+  Film,
   Link2,
   ListPlus,
   Loader2,
+  MessageSquare,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Square,
+  Trash2,
   Users,
   Volume2,
 } from 'lucide-react';
 import type {
   CharacterProfile,
   ConnectionInfo,
+  DialogueTurn,
   ExamplePrompt,
   GenerationMedia,
   GenerationParams,
@@ -37,6 +45,15 @@ import {
   getDisplayLabel,
 } from '../lib/gradioConfig';
 import { fetchLoraInfo } from '../lib/gradioClient';
+import {
+  CAMERA_AND_ACTION_PROMPTS,
+  DELIVERY_PRESETS,
+  type PromptPresetCategory,
+  appendPromptSnippet,
+  buildH3FinalPrompt,
+  getCastSpeakers,
+  getDurationStats,
+} from '../lib/h3PromptBuilder';
 import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { captureVideoFrame } from '../lib/videoFrame';
 import { MediaDropzone } from './MediaDropzone';
@@ -104,11 +121,28 @@ export function ComposerPanel({
   const [keyframeFeedback, setKeyframeFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
   );
+  const [shotsPickerOpen, setShotsPickerOpen] = useState(true);
+  const [shotCategory, setShotCategory] = useState<'all' | PromptPresetCategory>('all');
+  const [addedShotLabel, setAddedShotLabel] = useState<string | null>(null);
+  const [copiedFinalPrompt, setCopiedFinalPrompt] = useState(false);
 
   const guidance = getComputeGuidance(params);
   const refCount = media.references.filter(Boolean).length;
   const voiceCount = media.voices.filter(Boolean).length;
-  const canSubmit = Boolean(params.scene.trim() || media.startFrame || refCount > 0);
+  const castSpeakers = getCastSpeakers(media, params.referenceLabels);
+  const durationStats = getDurationStats(params.duration);
+  const filteredShotPresets =
+    shotCategory === 'all'
+      ? CAMERA_AND_ACTION_PROMPTS
+      : CAMERA_AND_ACTION_PROMPTS.filter((p) => p.category === shotCategory);
+  const hasDialogueText = params.dialogueLines.some((d) => d.text.trim().length > 0);
+  const canSubmit = Boolean(
+    params.scene.trim() ||
+      params.finalPrompt.trim() ||
+      hasDialogueText ||
+      media.startFrame ||
+      refCount > 0
+  );
   const activeLoraCount =
     (params.lora1 !== 'None' ? 1 : 0) +
     (params.lora2 !== 'None' ? 1 : 0) +
@@ -256,6 +290,73 @@ export function ComposerPanel({
     onParamsChange({ seed: Math.floor(Math.random() * 2147483647) });
   };
 
+  const syncDialoguePatch = (nextLines: DialogueTurn[]) => {
+    const firstWithText = nextLines.find((l) => l.text.trim());
+    onParamsChange({
+      dialogueLines: nextLines,
+      spokenLine: firstWithText ? firstWithText.text : nextLines[0]?.text || '',
+      language: firstWithText ? firstWithText.language : nextLines[0]?.language || params.language,
+    });
+  };
+
+  const handleAddDialogueLine = (speakerIndex = 0) => {
+    const nextLine: DialogueTurn = {
+      id: `dlg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      speakerIndex,
+      text: '',
+      language: params.language || 'English',
+      delivery: '',
+    };
+    syncDialoguePatch([...params.dialogueLines, nextLine]);
+  };
+
+  const handleUpdateDialogueLine = (id: string, patch: Partial<DialogueTurn>) => {
+    const next = params.dialogueLines.map((line) =>
+      line.id === id ? { ...line, ...patch } : line
+    );
+    syncDialoguePatch(next);
+  };
+
+  const handleMoveDialogueLine = (index: number, direction: 'up' | 'down') => {
+    const targetIdx = direction === 'up' ? index - 1 : index + 1;
+    if (targetIdx < 0 || targetIdx >= params.dialogueLines.length) return;
+    const copy = [...params.dialogueLines];
+    [copy[index], copy[targetIdx]] = [copy[targetIdx], copy[index]];
+    syncDialoguePatch(copy);
+  };
+
+  const handleRemoveDialogueLine = (id: string) => {
+    syncDialoguePatch(params.dialogueLines.filter((line) => line.id !== id));
+  };
+
+  const handleInsertCameraActionPreset = (label: string, snippet: string) => {
+    onParamsChange({ scene: appendPromptSnippet(params.scene, snippet) });
+    setAddedShotLabel(label);
+    window.setTimeout(() => {
+      setAddedShotLabel((prev) => (prev === label ? null : prev));
+    }, 1800);
+  };
+
+  const handleRebuildFinalPrompt = () => {
+    const rebuilt = buildH3FinalPrompt(params, media);
+    onParamsChange({
+      finalPrompt: rebuilt,
+      finalPromptEdited: false,
+    });
+  };
+
+  const handleCopyFinalPrompt = async () => {
+    const text = params.finalPrompt.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedFinalPrompt(true);
+      window.setTimeout(() => setCopiedFinalPrompt(false), 1800);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
   const handleBatchLoadReferences = async () => {
     const urls = batchUrlsText
       .split(/\r?\n/)
@@ -352,41 +453,272 @@ export function ComposerPanel({
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
-            <div className="space-y-1.5 sm:col-span-8">
-              <label htmlFor="spoken-input" className="block text-xs font-medium text-[#9BA3B4]">
-                Spoken line (optional lip-synced dialogue)
-              </label>
-              <input
-                id="spoken-input"
-                type="text"
-                value={params.spokenLine}
-                onChange={(e) => onParamsChange({ spokenLine: e.target.value })}
-                placeholder="Exact words the character says"
-                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
-              />
+          {/* 20 Camera Shot & Action Prompts */}
+          <div className="border-t border-[#1D222D] pt-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShotsPickerOpen((v) => !v)}
+                className="flex items-center gap-1.5 text-left text-xs font-semibold text-[#F1F3F7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+                aria-expanded={shotsPickerOpen}
+              >
+                {shotsPickerOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-[#6E7789]" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-[#6E7789]" aria-hidden="true" />
+                )}
+                <Film className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                <span>Camera Shots &amp; Action Prompts</span>
+                <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
+                  {CAMERA_AND_ACTION_PROMPTS.length}
+                </span>
+              </button>
+
+              {shotsPickerOpen && (
+                <div className="flex items-center gap-1 rounded-md border border-[#222732] bg-[#0B0D10] p-0.5">
+                  {(
+                    [
+                      { key: 'all', label: 'All (20)' },
+                      { key: 'camera', label: 'Camera Shots (10)' },
+                      { key: 'action', label: 'Actions (10)' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setShotCategory(tab.key)}
+                      className={`rounded-sm px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        shotCategory === tab.key
+                          ? 'bg-[#1D222D] text-[#F1F3F7]'
+                          : 'text-[#6E7789] hover:text-[#C4CBD8]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div className="space-y-1.5 sm:col-span-4">
-              <label htmlFor="language-select" className="block text-xs font-medium text-[#9BA3B4]">
-                Language
-              </label>
-              <select
-                id="language-select"
-                value={params.language}
-                onChange={(e) => onParamsChange({ language: e.target.value })}
-                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
-              >
-                {LANGUAGES.map((lang) => (
-                  <option key={lang} value={lang}>
-                    {lang}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {shotsPickerOpen && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-5">
+                  {filteredShotPresets.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleInsertCameraActionPreset(preset.label, preset.snippet)}
+                      title={preset.snippet}
+                      className="group flex items-center justify-between gap-1.5 rounded-md border border-[#262C39] bg-[#12151B] px-2.5 py-1.5 text-left text-xs text-[#C4CBD8] transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] hover:text-[#F1F3F7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                    >
+                      <span className="truncate">{preset.label}</span>
+                      <Plus
+                        className="h-3 w-3 shrink-0 text-[#6E7789] group-hover:text-[#E59F3D]"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-[#6E7789]">
+                  <span>Click any camera or action preset to append it to Scene &amp; action.</span>
+                  {addedShotLabel && (
+                    <span className="font-medium text-[#86EFAC]">Added: {addedShotLabel}</span>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {/* Character Dialogue Editor */}
+          <div className="border-t border-[#1D222D] pt-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                <h2 className="text-xs font-semibold text-[#F1F3F7]">Character Dialogue Editor</h2>
+                <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
+                  {refCount > 0
+                    ? `${refCount} cast ${refCount === 1 ? 'character' : 'characters'}`
+                    : 'Main speaker'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {refCount > 0 &&
+                  castSpeakers.map((sp) => (
+                    <button
+                      key={`quick-spk-${sp.speakerIndex}`}
+                      type="button"
+                      onClick={() => handleAddDialogueLine(sp.speakerIndex)}
+                      className="flex h-7 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#12151B] pl-1.5 pr-2.5 text-[11px] font-medium text-[#F1F3F7] transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] whitespace-nowrap"
+                    >
+                      {sp.previewUrl && (
+                        <img
+                          src={sp.previewUrl}
+                          alt={sp.label}
+                          referrerPolicy="no-referrer"
+                          className="h-4 w-4 rounded-sm object-cover"
+                        />
+                      )}
+                      <span>+ {sp.label}</span>
+                      {sp.hasVoice && (
+                        <Volume2 className="h-3 w-3 text-[#E59F3D]" aria-hidden="true" />
+                      )}
+                    </button>
+                  ))}
+
+                <button
+                  type="button"
+                  onClick={() => handleAddDialogueLine(0)}
+                  className="flex h-7 items-center gap-1 rounded-md border border-[#2C3342] bg-[#12151B] px-2.5 text-[11px] font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] whitespace-nowrap"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                  Add dialogue line
+                </button>
+              </div>
+            </div>
+
+            {params.dialogueLines.length === 0 ? (
+              <p className="text-xs text-[#6E7789]">
+                No spoken lines added yet. Add dialogue turns above to assign exact lines, languages,
+                and cloned voices (`&lt;Subject N&gt;` + `&lt;Audio N&gt;`) to your cast characters.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {params.dialogueLines.map((line, idx) => {
+                  const maxSpeakerIdx = Math.max(0, castSpeakers.length - 1);
+                  const safeSpeakerIdx = Math.min(line.speakerIndex, maxSpeakerIdx);
+                  return (
+                    <div
+                      key={line.id}
+                      className="rounded-md border border-[#222732] bg-[#12151B] p-3 space-y-2.5"
+                    >
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                        <div className="sm:col-span-4 space-y-1">
+                          <label
+                            htmlFor={`dlg-speaker-${line.id}`}
+                            className="block text-[11px] text-[#9BA3B4]"
+                          >
+                            Speaker {idx + 1}
+                          </label>
+                          <select
+                            id={`dlg-speaker-${line.id}`}
+                            value={safeSpeakerIdx}
+                            onChange={(e) =>
+                              handleUpdateDialogueLine(line.id, {
+                                speakerIndex: parseInt(e.target.value, 10) || 0,
+                              })
+                            }
+                            className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none"
+                          >
+                            {castSpeakers.map((sp) => (
+                              <option key={sp.speakerIndex} value={sp.speakerIndex}>
+                                {refCount > 0
+                                  ? `${sp.subjectTag} — ${sp.label}${sp.hasVoice ? ` (Voice ${sp.speakerIndex + 1})` : ''}`
+                                  : `Main character${sp.hasVoice ? ' (Voice 1)' : ''}`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="sm:col-span-4 space-y-1">
+                          <label
+                            htmlFor={`dlg-delivery-${line.id}`}
+                            className="block text-[11px] text-[#9BA3B4]"
+                          >
+                            Delivery / expression
+                          </label>
+                          <input
+                            id={`dlg-delivery-${line.id}`}
+                            type="text"
+                            list={`delivery-presets-${line.id}`}
+                            value={line.delivery || ''}
+                            onChange={(e) =>
+                              handleUpdateDialogueLine(line.id, { delivery: e.target.value })
+                            }
+                            placeholder="calmly, smiling warmly..."
+                            className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                          />
+                          <datalist id={`delivery-presets-${line.id}`}>
+                            {DELIVERY_PRESETS.map((preset) => (
+                              <option key={preset} value={preset} />
+                            ))}
+                          </datalist>
+                        </div>
+
+                        <div className="sm:col-span-2 space-y-1">
+                          <label
+                            htmlFor={`dlg-lang-${line.id}`}
+                            className="block text-[11px] text-[#9BA3B4]"
+                          >
+                            Language
+                          </label>
+                          <select
+                            id={`dlg-lang-${line.id}`}
+                            value={line.language}
+                            onChange={(e) =>
+                              handleUpdateDialogueLine(line.id, { language: e.target.value })
+                            }
+                            className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2 text-xs text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none"
+                          >
+                            {LANGUAGES.map((lang) => (
+                              <option key={lang} value={lang}>
+                                {lang}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="sm:col-span-2 flex items-end justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleMoveDialogueLine(idx, 'up')}
+                            disabled={idx === 0}
+                            title="Move line up"
+                            aria-label="Move line up"
+                            className="flex h-9 w-8 items-center justify-center rounded-sm border border-[#2C3342] bg-[#0B0D10] text-[#9BA3B4] hover:text-[#F1F3F7] disabled:opacity-35"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveDialogueLine(idx, 'down')}
+                            disabled={idx === params.dialogueLines.length - 1}
+                            title="Move line down"
+                            aria-label="Move line down"
+                            className="flex h-9 w-8 items-center justify-center rounded-sm border border-[#2C3342] bg-[#0B0D10] text-[#9BA3B4] hover:text-[#F1F3F7] disabled:opacity-35"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDialogueLine(line.id)}
+                            title="Remove dialogue line"
+                            aria-label="Remove dialogue line"
+                            className="flex h-9 w-8 items-center justify-center rounded-sm border border-[#2C3342] bg-[#0B0D10] text-[#6E7789] hover:text-[#EF4444]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={line.text}
+                        onChange={(e) =>
+                          handleUpdateDialogueLine(line.id, { text: e.target.value })
+                        }
+                        placeholder="Exact words spoken by this character..."
+                        aria-label={`Dialogue line ${idx + 1} text`}
+                        className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-t border-[#1D222D] pt-4">
             <div className="space-y-1.5">
               <label htmlFor="sfx-input" className="block text-xs font-medium text-[#9BA3B4]">
                 Sound effects and ambience (optional)
@@ -413,6 +745,76 @@ export function ComposerPanel({
                 placeholder="Soft lo-fi jazz, sustained cellos..."
                 className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
               />
+            </div>
+          </div>
+
+          {/* Client-Built Final H3 Prompt */}
+          <div className="border-t border-[#1D222D] pt-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="final-prompt-input"
+                  className="text-xs font-semibold text-[#F1F3F7]"
+                >
+                  Final Prompt (H3 Best Practice)
+                </label>
+                <span className="font-mono text-[11px] text-[#6E7789]">
+                  {params.finalPromptEdited ? 'Manual edit' : 'Auto-synced'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRebuildFinalPrompt}
+                  className="flex h-7 items-center gap-1 rounded-sm border border-[#2C3342] bg-[#12151B] px-2.5 text-[11px] font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  Rebuild
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleCopyFinalPrompt();
+                  }}
+                  disabled={!params.finalPrompt.trim()}
+                  className="flex h-7 items-center gap-1 rounded-sm border border-[#2C3342] bg-[#12151B] px-2.5 text-[11px] font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] disabled:opacity-45 whitespace-nowrap"
+                >
+                  {copiedFinalPrompt ? (
+                    <Check className="h-3 w-3 text-[#86EFAC]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  {copiedFinalPrompt ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              id="final-prompt-input"
+              rows={7}
+              value={params.finalPrompt}
+              onChange={(e) =>
+                onParamsChange({
+                  finalPrompt: e.target.value,
+                  finalPromptEdited: true,
+                })
+              }
+              placeholder="Built automatically from your scene, camera/action presets, added characters, dialogue turns, frames, LoRA triggers, sound effects, and music..."
+              className="w-full resize-y rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 py-2.5 font-mono text-xs leading-relaxed text-[#E2E6EE] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6E7789]">
+              <span className="font-mono tabular-nums">
+                {durationStats.secsLabel}s · {durationStats.frames} frames
+                {media.startFrame ? ' · Start frame' : ''}
+                {media.endFrame ? ' · End frame' : ''}
+                {refCount > 0 ? ` · ${refCount} ref${refCount === 1 ? '' : 's'}` : ''}
+                {voiceCount > 0 ? ` · ${voiceCount} voice${voiceCount === 1 ? '' : 's'}` : ''}
+              </span>
+              <span>
+                Sent verbatim to H3 as your structured prompt.
+              </span>
             </div>
           </div>
         </section>

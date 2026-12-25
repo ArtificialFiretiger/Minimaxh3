@@ -54,6 +54,14 @@ export interface ExamplePrompt {
   backgroundMusic: string;
 }
 
+export interface DialogueTurn {
+  id: string;
+  speakerIndex: number;
+  text: string;
+  language: string;
+  delivery?: string;
+}
+
 export interface GenerationParams {
   scene: string;
   spokenLine: string;
@@ -76,6 +84,9 @@ export interface GenerationParams {
   customLoraStrength: number;
   autoTriggerWords: boolean;
   customSteps: number;
+  dialogueLines: DialogueTurn[];
+  finalPrompt: string;
+  finalPromptEdited: boolean;
 }
 
 export interface GenerationMedia {

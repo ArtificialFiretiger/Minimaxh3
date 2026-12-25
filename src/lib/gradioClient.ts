@@ -314,8 +314,10 @@ export async function startGeneration(
     voices.push(await uploadCached(media.voices[i] ?? null, `voice ${i + 1}`));
   }
 
+  const effectivePrompt = (params.finalPrompt || '').trim() || params.scene;
+
   const payload: unknown[] = [
-    params.scene, // 0: comp 6
+    effectivePrompt, // 0: comp 6
     params.spokenLine, // 1: comp 8
     params.language, // 2: comp 9
     params.soundEffects, // 3: comp 12
@@ -409,11 +411,12 @@ export async function loadLatestVideo(
 
 export function buildCurlSnippet(baseUrl: string, params: GenerationParams): string {
   const cleanBase = normalizeBaseUrl(baseUrl);
+  const effectivePrompt = (params.finalPrompt || '').trim() || params.scene;
   const payload = {
     fn_index: FN_INDEX.startGeneration,
     session_hash: 'h3studio_cli',
     data: [
-      params.scene,
+      effectivePrompt,
       params.spokenLine,
       params.language,
       params.soundEffects,

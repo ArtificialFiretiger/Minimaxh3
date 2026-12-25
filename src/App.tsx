@@ -19,6 +19,7 @@ import type {
   StatusLogEntry,
 } from './types';
 import { DEFAULT_ENDPOINT_URL, DEFAULT_PARAMS, STORAGE_KEYS } from './lib/gradioConfig';
+import { buildH3FinalPrompt } from './lib/h3PromptBuilder';
 import {
   cloneLocalMedia,
   deleteCharacterFromServer,
@@ -106,7 +107,23 @@ function readStoredDraft(): GenerationParams {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.draftParams);
     if (!raw) return DEFAULT_PARAMS;
-    return { ...DEFAULT_PARAMS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    const merged: GenerationParams = {
+      ...DEFAULT_PARAMS,
+      ...parsed,
+      dialogueLines: Array.isArray(parsed?.dialogueLines) ? parsed.dialogueLines : [],
+    };
+    if (merged.dialogueLines.length === 0 && merged.spokenLine.trim()) {
+      merged.dialogueLines = [
+        {
+          id: 'line-migrated-1',
+          speakerIndex: 0,
+          text: merged.spokenLine.trim(),
+          language: merged.language || 'English',
+        },
+      ];
+    }
+    return merged;
   } catch {
     return DEFAULT_PARAMS;
   }
@@ -260,6 +277,15 @@ export default function App() {
       // storage unavailable
     }
   }, [params]);
+
+  // Keep Final H3 Prompt auto-synced unless the user switched into manual edit mode
+  useEffect(() => {
+    if (params.finalPromptEdited) return;
+    const built = buildH3FinalPrompt(params, media);
+    if (built !== params.finalPrompt) {
+      setParams((prev) => (prev.finalPromptEdited ? prev : { ...prev, finalPrompt: built }));
+    }
+  }, [params, media]);
 
   const appendLog = useCallback((source: StatusLogEntry['source'], message: string) => {
     const trimmed = message.trim();
@@ -985,6 +1011,17 @@ export default function App() {
       language: example.language,
       soundEffects: example.soundEffects,
       backgroundMusic: example.backgroundMusic,
+      dialogueLines: example.spokenLine.trim()
+        ? [
+            {
+              id: makeId('dlg'),
+              speakerIndex: 0,
+              text: example.spokenLine.trim(),
+              language: example.language || 'English',
+            },
+          ]
+        : [],
+      finalPromptEdited: false,
     }));
   }, []);
 
@@ -1017,7 +1054,14 @@ export default function App() {
   );
 
   const enqueueCurrent = useCallback(() => {
-    if (!params.scene.trim() && !media.startFrame && media.references.every((r) => !r)) return;
+    const hasPromptInput = Boolean(
+      params.scene.trim() ||
+        params.finalPrompt.trim() ||
+        params.dialogueLines.some((d) => d.text.trim()) ||
+        media.startFrame ||
+        media.references.some(Boolean)
+    );
+    if (!hasPromptInput) return;
     const jobId = makeId('job');
     const snapshot = cloneMediaSnapshot(media);
     const hasAnyMedia =
@@ -1037,11 +1081,18 @@ export default function App() {
       showQueueNotice(`Added to queue (#${next.length})`);
       return next;
     });
-    appendLog('queue', `Queued: ${(params.scene || 'Visual generation').slice(0, 72)}`);
+    appendLog('queue', `Queued: ${(params.scene || params.finalPrompt || 'Visual generation').slice(0, 72)}`);
   }, [params, media, buildJobRecord, showQueueNotice, appendLog]);
 
   const handleSubmit = useCallback(() => {
-    if (!params.scene.trim() && !media.startFrame && media.references.every((r) => !r)) return;
+    const hasPromptInput = Boolean(
+      params.scene.trim() ||
+        params.finalPrompt.trim() ||
+        params.dialogueLines.some((d) => d.text.trim()) ||
+        media.startFrame ||
+        media.references.some(Boolean)
+    );
+    if (!hasPromptInput) return;
     if (runningJobIdRef.current || dispatchingRef.current) {
       enqueueCurrent();
       return;
