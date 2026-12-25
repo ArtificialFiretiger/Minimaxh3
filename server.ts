@@ -85,6 +85,13 @@ function isPrivateOrBlockedIp(ip: string): boolean {
     if (normalized.startsWith('::ffff:')) {
       const mapped = normalized.slice('::ffff:'.length);
       if (net.isIP(mapped) === 4) return isPrivateOrBlockedIpv4(mapped);
+      const hexPair = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1], 16);
+        const lo = parseInt(hexPair[2], 16);
+        return isPrivateOrBlockedIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+      }
+      return true;
     }
     if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // unique local
     if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
@@ -96,7 +103,7 @@ function isPrivateOrBlockedIp(ip: string): boolean {
   return true;
 }
 
-async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+async function assertPublicHttpUrl(rawUrl: string, isRedirect = false): Promise<URL> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -107,6 +114,7 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
     throw new Error('Only http:// and https:// URLs are allowed.');
   }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const safeHost = hostname.replace(/[^a-z0-9._:-]/gi, '') || 'remote host';
   if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
     throw new Error('Local or private hostnames are not allowed.');
   }
@@ -118,11 +126,12 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   }
   const records = await dns.lookup(hostname, { all: true, verbatim: true });
   if (!records.length) {
-    throw new Error('Could not resolve host.');
+    throw new Error(`Could not resolve host "${safeHost}".`);
   }
   for (const record of records) {
     if (isPrivateOrBlockedIp(record.address)) {
-      throw new Error('Resolved address points to a private or blocked network.');
+      const label = isRedirect ? 'Redirect address' : 'Resolved address';
+      throw new Error(`${label} for "${safeHost}" points to a private or blocked network.`);
     }
   }
   return parsed;
@@ -677,6 +686,8 @@ function isStrictPrunaDeliveryUrl(rawUrl: string): URL | null {
       parsed.protocol === 'https:' &&
       parsed.hostname.toLowerCase() === 'api.pruna.ai' &&
       !parsed.port &&
+      !parsed.username &&
+      !parsed.password &&
       parsed.pathname.startsWith('/v1/predictions/delivery/')
     ) {
       return parsed;
@@ -690,17 +701,21 @@ function isStrictPrunaDeliveryUrl(rawUrl: string): URL | null {
 function unwrapPrunaDeliverySourceUrl(rawUrl: string): string {
   try {
     const trimmed = rawUrl.trim();
-    if (/^(\/|https?:\/\/)/i.test(trimmed)) {
-      const parsed = new URL(trimmed, 'http://localhost');
-      if (
-        parsed.pathname.endsWith('/api/pruna/delivery') ||
-        parsed.pathname.endsWith('/api/pruna.php')
-      ) {
-        const inner = parsed.searchParams.get('url') || '';
-        const strict = isStrictPrunaDeliveryUrl(inner);
-        if (strict) {
-          return strict.toString();
-        }
+    if (!trimmed) return rawUrl;
+    const candidate = /^https?:\/\//i.test(trimmed)
+      ? new URL(trimmed)
+      : new URL(`/${trimmed.replace(/^\/+/, '')}`, 'http://localhost');
+    const normalizedPath = candidate.pathname;
+    const isDeliveryProxy = normalizedPath.endsWith('/api/pruna/delivery');
+    const isPhpProxy = normalizedPath.endsWith('/api/pruna.php');
+    if (isDeliveryProxy || isPhpProxy) {
+      if (isPhpProxy && candidate.searchParams.get('action') !== 'delivery') {
+        return rawUrl;
+      }
+      const inner = candidate.searchParams.get('url') || '';
+      const strict = isStrictPrunaDeliveryUrl(inner);
+      if (strict) {
+        return strict.toString();
       }
     }
   } catch {
@@ -723,7 +738,13 @@ async function fetchPublicRemoteUrl(
         Accept: acceptHeader,
         'User-Agent': 'H3-Studio-MediaFetcher/1.0',
       };
-      if (currentUrl.protocol === 'https:' && currentUrl.hostname.toLowerCase() === 'api.pruna.ai') {
+      if (
+        currentUrl.protocol === 'https:' &&
+        currentUrl.hostname.toLowerCase() === 'api.pruna.ai' &&
+        !currentUrl.port &&
+        !currentUrl.username &&
+        !currentUrl.password
+      ) {
         const prunaKey = getPrunaApiKey();
         if (prunaKey) {
           headers.apikey = prunaKey;
@@ -741,7 +762,7 @@ async function fetchPublicRemoteUrl(
           throw new Error('Too many redirects while fetching media URL.');
         }
         const nextUrl = new URL(location, currentUrl).toString();
-        currentUrl = await assertPublicHttpUrl(nextUrl);
+        currentUrl = await assertPublicHttpUrl(nextUrl, true);
         continue;
       }
       return { response: resp, finalUrl: currentUrl };
@@ -977,7 +998,7 @@ async function startServer() {
             throw new Error('Too many redirects while fetching media URL.');
           }
           const nextUrl = new URL(location, currentUrl).toString();
-          currentUrl = await assertPublicHttpUrl(nextUrl);
+          currentUrl = await assertPublicHttpUrl(nextUrl, true);
           continue;
         }
 
@@ -1492,6 +1513,8 @@ async function startServer() {
         parsed.protocol === 'https:' &&
         parsed.hostname.toLowerCase() === 'api.pruna.ai' &&
         !parsed.port &&
+        !parsed.username &&
+        !parsed.password &&
         parsed.pathname.startsWith('/v1/files/')
       );
     } catch {
@@ -1741,7 +1764,11 @@ async function startServer() {
       let upstream: Response | null = null;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const isPrunaHost =
-          currentUrl.protocol === 'https:' && currentUrl.hostname.toLowerCase() === 'api.pruna.ai';
+          currentUrl.protocol === 'https:' &&
+          currentUrl.hostname.toLowerCase() === 'api.pruna.ai' &&
+          !currentUrl.port &&
+          !currentUrl.username &&
+          !currentUrl.password;
         const resp = await fetch(currentUrl.toString(), {
           method: 'GET',
           redirect: 'manual',
@@ -1755,7 +1782,7 @@ async function startServer() {
           if (!loc || hop === MAX_REDIRECTS) {
             throw new Error('Too many redirects from delivery endpoint.');
           }
-          currentUrl = await assertPublicHttpUrl(new URL(loc, currentUrl).toString());
+          currentUrl = await assertPublicHttpUrl(new URL(loc, currentUrl).toString(), true);
           continue;
         }
         upstream = resp;

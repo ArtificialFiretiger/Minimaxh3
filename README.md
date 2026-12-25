@@ -61,6 +61,7 @@ memory_limit = 256M
 - **Multi-speaker voice isolation**: Every `<Audio N>` is declared inside `subject_definitions:` with its paired character name, isolated in `retention_analysis:` so voices do not bleed or swap between speakers, and paired with a duration warning when 2+ lines are squeezed into a clip shorter than 8 seconds.
 - **Dialogue required for voice references**: If voice clips are attached with no scripted dialogue lines, H3 marks them as `silent_reference`. Add lines in the **Dialogue Editor** so H3 speaks in the referenced voice timbre.
 - **Large upload errors on PHP**: If PHP returns `413` mentioning `post_max_size`, compress the image/audio or raise `post_max_size` in your PHP configuration.
+- **Server video archive (`/videos`)**: Completed Pruna delivery URLs (including relative `api/pruna.php?action=delivery&url=...` and `/api/pruna/delivery?url=...` proxy links) are unwrapped to the verified `https://api.pruna.ai/v1/predictions/delivery/...` address before downloading. Both Express and PHP block loopback, private, link-local, benchmarking, and CGNAT (`100.64.0.0/10`) ranges while allowing public addresses such as `100.51.x.x` used by `api.pruna.ai`, and report the blocked hostname if a remote host or redirect is rejected.
 - **Proxy diagnostics**: The Monitor log displays each uploaded file ID, image/audio counts, active model, and H3 prompt mode. Server logs print concise non-secret summaries (`[pruna/files]` and `[pruna/predictions]`) without logging API keys, base64 payloads, or prompt text.
 
 ## Project Structure

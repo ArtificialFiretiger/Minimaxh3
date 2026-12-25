@@ -86,6 +86,8 @@ function isStrictPrunaDeliveryUrl(string $rawUrl): ?string {
         $scheme === 'https' &&
         $host === 'api.pruna.ai' &&
         empty($parts['port']) &&
+        empty($parts['user']) &&
+        empty($parts['pass']) &&
         str_starts_with($path, '/v1/predictions/delivery/')
     ) {
         return $trimmed;
@@ -108,6 +110,8 @@ function isStrictPrunaFileUrl(mixed $rawUrl): bool {
         $scheme === 'https' &&
         $host === 'api.pruna.ai' &&
         empty($parts['port']) &&
+        empty($parts['user']) &&
+        empty($parts['pass']) &&
         str_starts_with($path, '/v1/files/')
     );
 }
@@ -155,16 +159,33 @@ function sanitizeUploadFilename(string $rawName): string {
 }
 
 function isBlockedIp(string $ip): bool {
+    $lower = strtolower($ip);
+    if (str_starts_with($lower, '::ffff:')) {
+        $mapped = substr($lower, 7);
+        if (filter_var($mapped, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return isBlockedIp($mapped);
+        }
+        $packed = @inet_pton($ip);
+        if (is_string($packed) && strlen($packed) === 16) {
+            $ipv4 = @inet_ntop(substr($packed, 12, 4));
+            if (is_string($ipv4) && filter_var($ipv4, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                return isBlockedIp($ipv4);
+            }
+        }
+        return true;
+    }
     if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
         return true;
     }
     if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-        $long = ip2long($ip);
-        if ($long === false) {
+        $parts = explode('.', $ip);
+        if (count($parts) !== 4) {
             return true;
         }
-        $ipInt = (int)sprintf('%u', $long);
-        if (($ipInt >= 1677721600 && $ipInt <= 1681915903) || ($ipInt >= 0 && $ipInt <= 16777215)) {
+        $a = (int)$parts[0];
+        $b = (int)$parts[1];
+        // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 198.18.0.0/15 (benchmarking), and multicast/reserved
+        if ($a === 0 || ($a === 100 && $b >= 64 && $b <= 127) || ($a === 198 && ($b === 18 || $b === 19)) || $a >= 224) {
             return true;
         }
     }
@@ -182,6 +203,7 @@ function assertPublicHttpUrl(string $rawUrl): string {
         throw new RuntimeException('Only http/https redirect URLs are allowed.');
     }
     $host = strtolower(trim($parts['host'], '[]'));
+    $safeHost = preg_replace('/[^a-z0-9._:-]/i', '', $host) ?: 'redirect host';
     if ($host === '' || $host === 'localhost' || str_ends_with($host, '.localhost') || str_ends_with($host, '.local')) {
         throw new RuntimeException('Blocked private or local redirect host.');
     }
@@ -193,11 +215,11 @@ function assertPublicHttpUrl(string $rawUrl): string {
     }
     $ips = @gethostbynamel($host);
     if (!is_array($ips) || empty($ips)) {
-        throw new RuntimeException('Unable to resolve redirect host.');
+        throw new RuntimeException("Unable to resolve redirect host \"{$safeHost}\".");
     }
     foreach ($ips as $ip) {
         if (isBlockedIp($ip)) {
-            throw new RuntimeException('Redirect host resolved to a private network.');
+            throw new RuntimeException("Redirect host \"{$safeHost}\" resolved to a private or blocked network.");
         }
     }
     return $trimmed;
