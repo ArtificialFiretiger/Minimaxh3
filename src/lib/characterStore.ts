@@ -5,6 +5,19 @@ const DB_NAME = 'h3studio_characters_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'characters';
 
+export const MAX_CHARACTER_IMAGES = 9;
+export const MAX_CHARACTER_DESCRIPTION_CHARS = 2000;
+
+export function getCharacterImages(profile: {
+  image: LocalMediaFile | null;
+  images?: LocalMediaFile[];
+}): LocalMediaFile[] {
+  if (Array.isArray(profile.images) && profile.images.length > 0) {
+    return profile.images;
+  }
+  return profile.image ? [profile.image] : [];
+}
+
 interface StoredMediaBlob {
   blob: Blob;
   name: string;
@@ -18,6 +31,7 @@ interface StoredCharacterRow {
   createdAt: string;
   updatedAt: string;
   image: StoredMediaBlob | null;
+  images?: StoredMediaBlob[];
   audio: StoredMediaBlob | null;
 }
 
@@ -75,15 +89,27 @@ export async function loadCharactersFromDb(): Promise<CharacterProfile[]> {
       req.onsuccess = () => {
         const rows = (req.result as StoredCharacterRow[] | undefined) || [];
         const profiles: CharacterProfile[] = rows
-          .map((row) => ({
-            id: row.id,
-            name: row.name,
-            description: row.description || '',
-            createdAt: row.createdAt,
-            updatedAt: row.updatedAt,
-            image: fromStoredMedia(row.image),
-            audio: fromStoredMedia(row.audio),
-          }))
+          .map((row) => {
+            const hydratedImages =
+              Array.isArray(row.images) && row.images.length > 0
+                ? row.images
+                    .map((img) => fromStoredMedia(img))
+                    .filter((x): x is LocalMediaFile => Boolean(x))
+                : (() => {
+                    const single = fromStoredMedia(row.image);
+                    return single ? [single] : [];
+                  })();
+            return {
+              id: row.id,
+              name: row.name,
+              description: row.description || '',
+              createdAt: row.createdAt,
+              updatedAt: row.updatedAt,
+              image: hydratedImages[0] ?? null,
+              images: hydratedImages,
+              audio: fromStoredMedia(row.audio),
+            };
+          })
           .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
         resolve(profiles);
       };
@@ -96,13 +122,18 @@ export async function loadCharactersFromDb(): Promise<CharacterProfile[]> {
 
 export async function saveCharacterToDb(profile: CharacterProfile): Promise<void> {
   const db = await openDatabase();
+  const imgList = getCharacterImages(profile).slice(0, MAX_CHARACTER_IMAGES);
+  const storedImages = imgList
+    .map((img) => toStoredMedia(img))
+    .filter((x): x is StoredMediaBlob => Boolean(x));
   const row: StoredCharacterRow = {
     id: profile.id,
     name: profile.name,
     description: profile.description,
     createdAt: profile.createdAt,
     updatedAt: profile.updatedAt,
-    image: toStoredMedia(profile.image),
+    image: storedImages[0] ?? null,
+    images: storedImages,
     audio: toStoredMedia(profile.audio),
   };
 
@@ -156,6 +187,7 @@ interface ExportedCharacterEntry {
   createdAt?: string;
   updatedAt?: string;
   image: ExportedCharacterMedia | null;
+  images?: ExportedCharacterMedia[];
   audio: ExportedCharacterMedia | null;
 }
 
@@ -260,14 +292,16 @@ export async function exportCharactersToBundle(
 
   const exportedEntries: ExportedCharacterEntry[] = [];
   for (const profile of profiles) {
-    const image = profile.image
-      ? {
-          name: profile.image.name,
-          type: profile.image.type || profile.image.file.type || 'image/png',
-          size: profile.image.size,
-          dataUrl: await blobToDataUrl(profile.image.file),
-        }
-      : null;
+    const profileImages = getCharacterImages(profile).slice(0, MAX_CHARACTER_IMAGES);
+    const exportedImages: ExportedCharacterMedia[] = [];
+    for (const img of profileImages) {
+      exportedImages.push({
+        name: img.name,
+        type: img.type || img.file.type || 'image/png',
+        size: img.size,
+        dataUrl: await blobToDataUrl(img.file),
+      });
+    }
 
     const audio = profile.audio
       ? {
@@ -284,7 +318,8 @@ export async function exportCharactersToBundle(
       description: profile.description,
       createdAt: profile.createdAt,
       updatedAt: profile.updatedAt,
-      image,
+      image: exportedImages[0] ?? null,
+      images: exportedImages,
       audio,
     });
   }
@@ -358,16 +393,31 @@ export async function parseAndImportCharacters(
     }
 
     const description =
-      typeof obj.description === 'string' ? obj.description.trim().slice(0, 400) : '';
+      typeof obj.description === 'string'
+        ? obj.description.trim().slice(0, MAX_CHARACTER_DESCRIPTION_CHARS)
+        : '';
 
-    const image = obj.image
-      ? decodeBase64DataUrl(obj.image, 'image', `${slugifyFilename(name)}.png`)
-      : null;
+    const rawImages =
+      Array.isArray(obj.images) && obj.images.length > 0
+        ? obj.images.slice(0, MAX_CHARACTER_IMAGES)
+        : obj.image
+          ? [obj.image]
+          : [];
+    const images: LocalMediaFile[] = [];
+    for (let imgIdx = 0; imgIdx < rawImages.length; imgIdx++) {
+      const decoded = decodeBase64DataUrl(
+        rawImages[imgIdx],
+        'image',
+        `${slugifyFilename(name)}-${imgIdx + 1}.png`
+      );
+      if (decoded) images.push(decoded);
+    }
+
     const audio = obj.audio
       ? decodeBase64DataUrl(obj.audio, 'audio', `${slugifyFilename(name)}.wav`)
       : null;
 
-    if (!image && !audio) {
+    if (images.length === 0 && !audio) {
       throw new Error(`Character "${name}" has no image or audio attachment.`);
     }
 
@@ -396,7 +446,8 @@ export async function parseAndImportCharacters(
       description,
       createdAt,
       updatedAt,
-      image,
+      image: images[0] ?? null,
+      images,
       audio,
     });
   }
@@ -418,6 +469,7 @@ interface ServerCharacterRecord {
   createdAt: string;
   updatedAt: string;
   image: ServerCharacterAssetInfo | null;
+  images?: ServerCharacterAssetInfo[];
   audio: ServerCharacterAssetInfo | null;
 }
 
@@ -452,17 +504,25 @@ async function hydrateServerAsset(asset: ServerCharacterAssetInfo | null): Promi
 }
 
 async function hydrateServerCharacter(record: ServerCharacterRecord): Promise<CharacterProfile> {
-  const [image, audio] = await Promise.all([
-    hydrateServerAsset(record.image),
+  const rawServerImages =
+    Array.isArray(record.images) && record.images.length > 0
+      ? record.images
+      : record.image
+        ? [record.image]
+        : [];
+  const [hydratedImages, audio] = await Promise.all([
+    Promise.all(rawServerImages.map((img) => hydrateServerAsset(img))),
     hydrateServerAsset(record.audio),
   ]);
+  const images = hydratedImages.filter((x): x is LocalMediaFile => Boolean(x));
   return {
     id: record.id,
     name: record.name,
     description: record.description || '',
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    image,
+    image: images[0] ?? null,
+    images,
     audio,
   };
 }
@@ -488,17 +548,25 @@ export async function fetchServerCharacters(): Promise<CharacterProfile[]> {
 export async function saveCharacterToServer(profile: CharacterProfile): Promise<CharacterProfile> {
   const { url } = await getCharactersEndpoint();
 
-  const keepImage = Boolean(profile.image?.serverUrl);
+  const profileImages = getCharacterImages(profile).slice(0, MAX_CHARACTER_IMAGES);
   const keepAudio = Boolean(profile.audio?.serverUrl);
 
+  const imagesPayload = await Promise.all(
+    profileImages.map(async (img) => {
+      if (img.serverUrl) {
+        return { keepServerUrl: img.serverUrl };
+      }
+      return {
+        name: img.name,
+        type: img.type || img.file.type || 'image/png',
+        dataUrl: await blobToDataUrl(img.file),
+      };
+    })
+  );
+
+  const keepImage = Boolean(profileImages[0]?.serverUrl);
   const imagePayload =
-    profile.image && !keepImage
-      ? {
-          name: profile.image.name,
-          type: profile.image.type || profile.image.file.type || 'image/png',
-          dataUrl: await blobToDataUrl(profile.image.file),
-        }
-      : null;
+    imagesPayload[0] && 'dataUrl' in imagesPayload[0] ? imagesPayload[0] : null;
 
   const audioPayload =
     profile.audio && !keepAudio
@@ -522,6 +590,7 @@ export async function saveCharacterToServer(profile: CharacterProfile): Promise<
       keepImage,
       keepAudio,
       image: imagePayload,
+      images: imagesPayload,
       audio: audioPayload,
     }),
   });
@@ -536,18 +605,25 @@ export async function saveCharacterToServer(profile: CharacterProfile): Promise<
   }
 
   const saved = json.character as ServerCharacterRecord;
+  const savedImagesInfo =
+    Array.isArray(saved.images) && saved.images.length > 0
+      ? saved.images
+      : saved.image
+        ? [saved.image]
+        : [];
+  const nextImages: LocalMediaFile[] = profileImages.map((img, i) => ({
+    ...cloneLocalMedia(img)!,
+    serverUrl: savedImagesInfo[i]?.url ?? img.serverUrl,
+  }));
+
   return {
     id: saved.id,
     name: saved.name,
     description: saved.description || '',
     createdAt: saved.createdAt,
     updatedAt: saved.updatedAt,
-    image: profile.image
-      ? {
-          ...cloneLocalMedia(profile.image)!,
-          serverUrl: saved.image?.url ?? profile.image.serverUrl,
-        }
-      : null,
+    image: nextImages[0] ?? null,
+    images: nextImages,
     audio: profile.audio
       ? {
           ...cloneLocalMedia(profile.audio)!,

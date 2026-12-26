@@ -57,6 +57,7 @@ import {
   getDurationStats,
   resolveCastAndVoiceBindings,
 } from '../lib/h3PromptBuilder';
+import { getCharacterImages } from '../lib/characterStore';
 import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { captureVideoFrame } from '../lib/videoFrame';
 import { MediaDropzone } from './MediaDropzone';
@@ -79,7 +80,7 @@ interface ComposerPanelProps {
   onParamsChange: (patch: Partial<GenerationParams>) => void;
   onMediaChange: (patch: Partial<GenerationMedia>) => void;
   onApplyExample: (example: ExamplePrompt) => void;
-  onApplyCharacter: (character: CharacterProfile) => { ok: boolean; message: string };
+  onApplyCharacter: (character: CharacterProfile, imageIndex?: number) => { ok: boolean; message: string };
   onOpenCharacters: () => void;
   onApplySet: (setItem: SetProfile) => { ok: boolean; message: string };
   onOpenSets: () => void;
@@ -128,6 +129,7 @@ export function ComposerPanel({
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
   const [charFeedback, setCharFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [pickerCharId, setPickerCharId] = useState<string | null>(null);
   const [grabbingLastFrame, setGrabbingLastFrame] = useState(false);
   const [keyframeFeedback, setKeyframeFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
@@ -1194,45 +1196,122 @@ export function ComposerPanel({
                     populate slots in one click.
                   </p>
                 ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {characters.map((char) => (
-                      <button
-                        key={char.id}
-                        type="button"
-                        onClick={() => {
-                          const res = onApplyCharacter(char);
-                          setCharFeedback(res);
-                          window.setTimeout(() => setCharFeedback(null), 3200);
-                        }}
-                        className="group flex items-center gap-2 rounded-md border border-[#2C3342] bg-[#12151B] p-1.5 pr-3 text-left transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
-                      >
-                        <div className="h-8 w-8 shrink-0 overflow-hidden rounded-sm bg-[#07080A] border border-[#222732] flex items-center justify-center">
-                          {char.image ? (
-                            <img
-                              src={char.image.previewUrl}
-                              alt={char.name}
-                              referrerPolicy="no-referrer"
-                              className="h-full w-full object-contain"
-                            />
-                          ) : (
-                            <Volume2 className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
-                          )}
+                  <>
+                    <div className="flex flex-wrap gap-2">
+                      {characters.map((char) => {
+                        const charImages = getCharacterImages(char);
+                        const imgCount = charImages.length;
+                        const primaryImage = charImages[0] ?? null;
+                        const isPickerOpen = pickerCharId === char.id && imgCount > 1;
+                        const summaryLabel =
+                          imgCount > 1 && char.audio
+                            ? `Pick 1 of ${imgCount} + Voice`
+                            : imgCount > 1
+                              ? `Pick 1 of ${imgCount} imgs`
+                              : imgCount === 1 && char.audio
+                                ? 'Image + Voice'
+                                : imgCount === 1
+                                  ? 'Image'
+                                  : 'Voice';
+                        return (
+                          <button
+                            key={char.id}
+                            type="button"
+                            onClick={() => {
+                              if (imgCount > 1) {
+                                setPickerCharId((prev) => (prev === char.id ? null : char.id));
+                                setCharFeedback(null);
+                              } else {
+                                setPickerCharId(null);
+                                const res = onApplyCharacter(char, 0);
+                                setCharFeedback(res);
+                                window.setTimeout(() => setCharFeedback(null), 3200);
+                              }
+                            }}
+                            aria-expanded={imgCount > 1 ? isPickerOpen : undefined}
+                            className={`group flex items-center gap-2 rounded-md border p-1.5 pr-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] ${
+                              isPickerOpen
+                                ? 'border-[#E59F3D] bg-[#171B23]'
+                                : 'border-[#2C3342] bg-[#12151B] hover:border-[#E59F3D]/70 hover:bg-[#171B23]'
+                            }`}
+                          >
+                            <div className="h-8 w-8 shrink-0 overflow-hidden rounded-sm bg-[#07080A] border border-[#222732] flex items-center justify-center">
+                              {primaryImage ? (
+                                <img
+                                  src={primaryImage.previewUrl}
+                                  alt={char.name}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-[#F1F3F7] group-hover:text-[#FDE6B8] truncate max-w-[130px]">
+                                + {char.name}
+                              </p>
+                              <p className="font-mono text-[10px] text-[#6E7789]">{summaryLabel}</p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const activePickerChar = characters.find((c) => c.id === pickerCharId);
+                      if (!activePickerChar) return null;
+                      const pickerImages = getCharacterImages(activePickerChar);
+                      if (pickerImages.length <= 1) return null;
+                      return (
+                        <div className="rounded-md border border-[#E59F3D]/40 bg-[#12151B] p-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs text-[#C4CBD8]">
+                              Pick 1 image for{' '}
+                              <span className="font-semibold text-[#F1F3F7]">
+                                {activePickerChar.name}
+                              </span>
+                              {activePickerChar.audio ? ' (loads with paired voice)' : ''}:
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setPickerCharId(null)}
+                              className="text-[11px] text-[#9BA3B4] hover:text-[#F1F3F7]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {pickerImages.map((img, idx) => (
+                              <button
+                                key={`${img.previewUrl}-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  const res = onApplyCharacter(activePickerChar, idx);
+                                  setCharFeedback(res);
+                                  setPickerCharId(null);
+                                  window.setTimeout(() => setCharFeedback(null), 3200);
+                                }}
+                                title={`Use image #${idx + 1}: ${img.name}`}
+                                aria-label={`Use image ${idx + 1} for ${activePickerChar.name}`}
+                                className="group relative h-14 w-14 overflow-hidden rounded-sm border border-[#2C3342] bg-[#07080A] transition-colors hover:border-[#E59F3D] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                              >
+                                <img
+                                  src={img.previewUrl}
+                                  alt={img.name}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                                <span className="absolute bottom-0 right-0 rounded-tl-sm bg-[#0B0D10]/85 px-1 font-mono text-[9px] text-[#F1F3F7] group-hover:bg-[#E59F3D] group-hover:font-semibold group-hover:text-[#0B0D10]">
+                                  #{idx + 1}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-[#F1F3F7] group-hover:text-[#FDE6B8] truncate max-w-[130px]">
-                            + {char.name}
-                          </p>
-                          <p className="font-mono text-[10px] text-[#6E7789]">
-                            {char.image && char.audio
-                              ? 'Image + Voice'
-                              : char.image
-                                ? 'Image'
-                                : 'Voice'}
-                          </p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+                      );
+                    })()}
+                  </>
                 )}
 
                 {charFeedback && (

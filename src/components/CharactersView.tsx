@@ -1,23 +1,33 @@
 import { useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
   Download,
   Edit3,
+  ImagePlus,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
+  Star,
   Trash2,
   Upload,
   UserPlus,
   Users,
   Volume2,
+  X,
 } from 'lucide-react';
 import type { CharacterProfile, LocalMediaFile } from '../types';
 import {
+  MAX_CHARACTER_DESCRIPTION_CHARS,
+  MAX_CHARACTER_IMAGES,
   cloneLocalMedia,
   exportCharactersToBundle,
+  getCharacterImages,
   parseAndImportCharacters,
 } from '../lib/characterStore';
+import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { MediaDropzone } from './MediaDropzone';
 
 interface CharactersViewProps {
@@ -28,9 +38,11 @@ interface CharactersViewProps {
   onSaveCharacter: (profile: CharacterProfile) => Promise<void>;
   onImportCharacters: (profiles: CharacterProfile[]) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
-  onApplyCharacter: (profile: CharacterProfile) => { ok: boolean; message: string };
+  onApplyCharacter: (profile: CharacterProfile, imageIndex?: number) => { ok: boolean; message: string };
   onGoToCompose: () => void;
 }
+
+const MAX_CLIENT_IMAGE_BYTES = 25 * 1024 * 1024;
 
 export function CharactersView({
   characters,
@@ -44,10 +56,16 @@ export function CharactersView({
   onGoToCompose,
 }: CharactersViewProps) {
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [image, setImage] = useState<LocalMediaFile | null>(null);
+  const [images, setImages] = useState<LocalMediaFile[]>([]);
+  const [imageUrlInput, setImageUrlInput] = useState('');
+  const [imageUrlOpen, setImageUrlOpen] = useState(false);
+  const [loadingImageUrl, setLoadingImageUrl] = useState(false);
+  const [imageDropActive, setImageDropActive] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
   const [audio, setAudio] = useState<LocalMediaFile | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -55,6 +73,7 @@ export function CharactersView({
   const [importing, setImporting] = useState(false);
   const [ioFeedback, setIoFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [activePreviewByChar, setActivePreviewByChar] = useState<Record<string, number>>({});
   const [applyFeedback, setApplyFeedback] = useState<{
     id: string;
     ok: boolean;
@@ -65,7 +84,10 @@ export function CharactersView({
     setEditingId(null);
     setName('');
     setDescription('');
-    setImage(null);
+    setImages([]);
+    setImageUrlInput('');
+    setImageUrlOpen(false);
+    setImageError(null);
     setAudio(null);
     setFormError(null);
   };
@@ -74,10 +96,115 @@ export function CharactersView({
     setEditingId(char.id);
     setName(char.name);
     setDescription(char.description);
-    setImage(cloneLocalMedia(char.image));
+    const clonedImgs = getCharacterImages(char)
+      .map((img) => cloneLocalMedia(img))
+      .filter((img): img is LocalMediaFile => Boolean(img));
+    setImages(clonedImgs);
+    setImageUrlInput('');
+    setImageUrlOpen(false);
+    setImageError(null);
     setAudio(cloneLocalMedia(char.audio));
     setFormError(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const appendImageFiles = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setImageError(null);
+    setFormError(null);
+
+    const remaining = MAX_CHARACTER_IMAGES - images.length;
+    if (remaining <= 0) {
+      setImageError(`You can attach up to ${MAX_CHARACTER_IMAGES} reference images per character.`);
+      return;
+    }
+
+    const added: LocalMediaFile[] = [];
+    const errors: string[] = [];
+
+    for (const file of files) {
+      if (added.length >= remaining) {
+        errors.push(`Limit reached (${MAX_CHARACTER_IMAGES} images max). Extra files were skipped.`);
+        break;
+      }
+      if (!file.type.startsWith('image/')) {
+        errors.push(`"${file.name}" is not an image file.`);
+        continue;
+      }
+      if (file.size === 0) {
+        errors.push(`"${file.name}" is empty.`);
+        continue;
+      }
+      if (file.size > MAX_CLIENT_IMAGE_BYTES) {
+        errors.push(`"${file.name}" exceeds the 25 MB limit.`);
+        continue;
+      }
+      added.push({
+        file,
+        previewUrl: URL.createObjectURL(file),
+        name: file.name,
+        size: file.size,
+        type: file.type || 'image/png',
+      });
+    }
+
+    if (added.length > 0) {
+      setImages((prev) => [...prev, ...added].slice(0, MAX_CHARACTER_IMAGES));
+    }
+    if (errors.length > 0) {
+      setImageError(errors[0]);
+    }
+  };
+
+  const handleAddImageUrl = async () => {
+    const trimmed = imageUrlInput.trim();
+    if (!trimmed) {
+      setImageError('Enter an image URL.');
+      return;
+    }
+    if (images.length >= MAX_CHARACTER_IMAGES) {
+      setImageError(`You can attach up to ${MAX_CHARACTER_IMAGES} reference images per character.`);
+      return;
+    }
+
+    setLoadingImageUrl(true);
+    setImageError(null);
+    setFormError(null);
+    try {
+      const loaded = await fetchMediaFromUrl(trimmed, 'image');
+      setImages((prev) => (prev.length >= MAX_CHARACTER_IMAGES ? prev : [...prev, loaded]));
+      setImageUrlInput('');
+      setImageUrlOpen(false);
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : 'Unable to load image from URL.');
+    } finally {
+      setLoadingImageUrl(false);
+    }
+  };
+
+  const moveImage = (fromIndex: number, toIndex: number) => {
+    if (toIndex < 0 || toIndex >= images.length || fromIndex === toIndex) return;
+    setImages((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, item);
+      return next;
+    });
+  };
+
+  const promotePrimaryImage = (index: number) => {
+    if (index <= 0 || index >= images.length) return;
+    setImages((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      return [item, ...next];
+    });
+  };
+
+  const removeImage = (index: number) => {
+    setImages((prev) => prev.filter((_, i) => i !== index));
+    setImageError(null);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -87,8 +214,8 @@ export function CharactersView({
       setFormError('Enter a character name.');
       return;
     }
-    if (!image && !audio) {
-      setFormError('Add at least a reference image or a voice WAV/audio clip.');
+    if (images.length === 0 && !audio) {
+      setFormError('Add at least one reference image or a voice WAV/audio clip.');
       return;
     }
 
@@ -97,13 +224,18 @@ export function CharactersView({
     try {
       const existing = editingId ? characters.find((c) => c.id === editingId) : null;
       const now = new Date().toISOString();
+      const clonedImages = images
+        .slice(0, MAX_CHARACTER_IMAGES)
+        .map((img) => cloneLocalMedia(img))
+        .filter((img): img is LocalMediaFile => Boolean(img));
       const profile: CharacterProfile = {
         id: existing ? existing.id : `char-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: trimmedName,
-        description: description.trim(),
+        description: description.trim().slice(0, MAX_CHARACTER_DESCRIPTION_CHARS),
         createdAt: existing ? existing.createdAt : now,
         updatedAt: now,
-        image: cloneLocalMedia(image),
+        image: clonedImages[0] ?? null,
+        images: clonedImages,
         audio: cloneLocalMedia(audio),
       };
       await onSaveCharacter(profile);
@@ -115,8 +247,8 @@ export function CharactersView({
     }
   };
 
-  const handleApply = (char: CharacterProfile) => {
-    const res = onApplyCharacter(char);
+  const handleApply = (char: CharacterProfile, imageIndex = 0) => {
+    const res = onApplyCharacter(char, imageIndex);
     setApplyFeedback({ id: char.id, ok: res.ok, message: res.message });
     if (res.ok) {
       window.setTimeout(() => {
@@ -217,8 +349,8 @@ export function CharactersView({
             Character Library
           </h1>
           <p className="mt-1 text-sm text-[#9BA3B4]">
-            Save character reference images and WAV voice clips on your server, export/import
-            bundles, and populate Compose slots in one click.
+            Save characters with up to {MAX_CHARACTER_IMAGES} reference images, a description, and
+            an optional WAV voice clip on your server. Pick any single image to load into Compose.
           </p>
         </div>
 
@@ -344,30 +476,203 @@ export function CharactersView({
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="char-desc" className="block text-xs font-medium text-[#9BA3B4]">
-                Reference label (optional, auto-fills &ldquo;Who / what is in each reference&rdquo;)
-              </label>
-              <input
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="char-desc" className="block text-xs font-medium text-[#C4CBD8]">
+                  Description
+                </label>
+                <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
+                  {description.length}/{MAX_CHARACTER_DESCRIPTION_CHARS}
+                </span>
+              </div>
+              <textarea
                 id="char-desc"
-                type="text"
+                rows={4}
+                maxLength={MAX_CHARACTER_DESCRIPTION_CHARS}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="e.g. the woman in the red trench coat"
-                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                placeholder="Describe appearance, wardrobe, personality, or visual notes (first line is also used when auto-filling reference labels)"
+                className="w-full resize-y rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 py-2.5 text-sm leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
               />
             </div>
 
-            <MediaDropzone
-              label="Character reference image"
-              accept="image/*"
-              kind="image"
-              value={image}
-              onChange={(next) => {
-                setImage(next);
-                if (formError) setFormError(null);
-              }}
-              hint="Drop image, click to upload, or use URL"
-            />
+            {/* Multi-image uploader */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#C4CBD8]">
+                  Reference images{' '}
+                  <span className="ml-1 font-mono text-[11px] tabular-nums text-[#6E7789]">
+                    {images.length}/{MAX_CHARACTER_IMAGES}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImageUrlOpen((v) => !v);
+                    setImageError(null);
+                  }}
+                  disabled={images.length >= MAX_CHARACTER_IMAGES}
+                  className="flex items-center gap-1 text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {imageUrlOpen ? 'Hide URL input' : 'Add from URL'}
+                </button>
+              </div>
+
+              {imageUrlOpen && (
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={imageUrlInput}
+                    onChange={(e) => {
+                      setImageUrlInput(e.target.value);
+                      if (imageError) setImageError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddImageUrl();
+                      }
+                    }}
+                    placeholder="https://example.com/character-angle.png"
+                    className="h-9 min-w-0 flex-1 rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleAddImageUrl();
+                    }}
+                    disabled={loadingImageUrl || images.length >= MAX_CHARACTER_IMAGES}
+                    className="flex h-9 items-center gap-1.5 rounded-md border border-[#2C3342] bg-[#171B23] px-3 text-xs font-medium text-[#F1F3F7] hover:border-[#E59F3D]/70 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {loadingImageUrl ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Add
+                  </button>
+                </div>
+              )}
+
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="sr-only"
+                onChange={(e) => {
+                  if (e.target.files) {
+                    appendImageFiles(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              {images.length > 0 && (
+                <div className="grid grid-cols-3 gap-2">
+                  {images.map((img, idx) => (
+                    <div
+                      key={`${img.previewUrl}-${idx}`}
+                      className="group relative aspect-square overflow-hidden rounded-md border border-[#2C3342] bg-[#07080A]"
+                    >
+                      <img
+                        src={img.previewUrl}
+                        alt={img.name}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-contain"
+                      />
+                      {idx === 0 && (
+                        <span className="absolute left-1 top-1 flex items-center gap-0.5 rounded-sm bg-[#E59F3D] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-[#0B0D10]">
+                          Primary
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => removeImage(idx)}
+                        title="Remove image"
+                        aria-label={`Remove ${img.name}`}
+                        className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-sm bg-[#0B0D10]/85 text-[#C4CBD8] hover:bg-[#EF4444] hover:text-white"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                      {images.length > 1 && (
+                        <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-0.5 bg-[#0B0D10]/85 px-1 py-0.5">
+                          <button
+                            type="button"
+                            onClick={() => moveImage(idx, idx - 1)}
+                            disabled={idx === 0}
+                            title="Move left"
+                            aria-label={`Move ${img.name} left`}
+                            className="flex h-5 w-5 items-center justify-center rounded-sm text-[#C4CBD8] hover:text-[#F1F3F7] disabled:opacity-25"
+                          >
+                            <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                          {idx > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => promotePrimaryImage(idx)}
+                              title="Set as primary image"
+                              aria-label={`Set ${img.name} as primary image`}
+                              className="flex h-5 items-center gap-0.5 rounded-sm px-1 text-[10px] text-[#E59F3D] hover:bg-[#E59F3D]/20"
+                            >
+                              <Star className="h-2.5 w-2.5" aria-hidden="true" />
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[9px] text-[#6E7789]">#1</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => moveImage(idx, idx + 1)}
+                            disabled={idx === images.length - 1}
+                            title="Move right"
+                            aria-label={`Move ${img.name} right`}
+                            className="flex h-5 w-5 items-center justify-center rounded-sm text-[#C4CBD8] hover:text-[#F1F3F7] disabled:opacity-25"
+                          >
+                            <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {images.length < MAX_CHARACTER_IMAGES && (
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setImageDropActive(true);
+                  }}
+                  onDragLeave={() => setImageDropActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setImageDropActive(false);
+                    if (e.dataTransfer.files?.length) {
+                      appendImageFiles(e.dataTransfer.files);
+                    }
+                  }}
+                  className={`flex w-full flex-col items-center justify-center gap-1.5 rounded-md border border-dashed px-4 py-5 text-center transition-colors ${
+                    imageDropActive
+                      ? 'border-[#E59F3D] bg-[#E59F3D]/10 text-[#FDE6B8]'
+                      : 'border-[#2C3342] bg-[#0B0D10] text-[#9BA3B4] hover:border-[#414B60] hover:text-[#F1F3F7]'
+                  }`}
+                >
+                  <ImagePlus className="h-5 w-5 text-[#E59F3D]" aria-hidden="true" />
+                  <span className="text-xs font-medium">
+                    {images.length === 0
+                      ? 'Drop images here or click to upload'
+                      : `Add more images (${MAX_CHARACTER_IMAGES - images.length} remaining)`}
+                  </span>
+                  <span className="text-[11px] text-[#6E7789]">
+                    Select multiple angles, outfits, or close-ups · PNG, JPG, WebP, GIF, AVIF
+                  </span>
+                </button>
+              )}
+
+              {imageError && <p className="text-xs text-[#FCA5A5]">{imageError}</p>}
+            </div>
 
             <MediaDropzone
               label="Voice clip (WAV / audio, 2–15 s)"
@@ -389,7 +694,7 @@ export function CharactersView({
           )}
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#222732]">
-            {(name || description || image || audio) && (
+            {(name || description || images.length > 0 || audio) && (
               <button
                 type="button"
                 onClick={resetForm}
@@ -432,15 +737,22 @@ export function CharactersView({
                 No characters saved yet
               </p>
               <p className="max-w-sm text-xs leading-relaxed text-[#9BA3B4]">
-                Add a character with a reference portrait and a 2–15 s WAV voice sample on the left.
-                Saved characters are stored on your server and populate Reference + Voice slots in
-                one click.
+                Add a character with one or more reference images, a description, and an optional
+                2–15 s WAV voice sample on the left. Saved characters are stored on your server and
+                populate Reference + Voice slots in one click.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {characters.map((char) => {
                 const feedback = applyFeedback?.id === char.id ? applyFeedback : null;
+                const charImages = getCharacterImages(char);
+                const selectedIdx = Math.min(
+                  activePreviewByChar[char.id] ?? 0,
+                  Math.max(0, charImages.length - 1)
+                );
+                const activeImage = charImages[selectedIdx] ?? null;
+
                 return (
                   <div
                     key={char.id}
@@ -448,10 +760,10 @@ export function CharactersView({
                   >
                     <div>
                       <div className="relative aspect-[4/3] bg-[#07080A] border-b border-[#222732] flex items-center justify-center overflow-hidden">
-                        {char.image ? (
+                        {activeImage ? (
                           <img
-                            src={char.image.previewUrl}
-                            alt={char.name}
+                            src={activeImage.previewUrl}
+                            alt={`${char.name} (${selectedIdx + 1}/${charImages.length})`}
                             referrerPolicy="no-referrer"
                             className="h-full w-full object-contain"
                           />
@@ -461,18 +773,75 @@ export function CharactersView({
                             <span className="text-xs">Voice-only character</span>
                           </div>
                         )}
+                        {charImages.length > 1 && (
+                          <span className="absolute right-2 top-2 rounded-sm border border-[#2C3342] bg-[#0B0D10]/85 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F1F3F7]">
+                            {selectedIdx + 1}/{charImages.length} imgs
+                          </span>
+                        )}
                       </div>
+
+                      {charImages.length > 1 && (
+                        <div className="border-b border-[#222732] bg-[#0B0D10] px-3 py-2 space-y-1.5">
+                          <p className="text-[11px] text-[#6E7789]">
+                            Select 1 image to load as reference:
+                          </p>
+                          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                            {charImages.map((img, idx) => (
+                              <button
+                                key={`${img.previewUrl}-${idx}`}
+                                type="button"
+                                onClick={() =>
+                                  setActivePreviewByChar((prev) => ({
+                                    ...prev,
+                                    [char.id]: idx,
+                                  }))
+                                }
+                                aria-pressed={idx === selectedIdx}
+                                aria-label={`Select image ${idx + 1} for ${char.name}`}
+                                className={`relative h-11 w-11 shrink-0 overflow-hidden rounded-sm border transition-colors ${
+                                  idx === selectedIdx
+                                    ? 'border-[#E59F3D] ring-1 ring-[#E59F3D]'
+                                    : 'border-[#2C3342] opacity-70 hover:opacity-100'
+                                }`}
+                              >
+                                <img
+                                  src={img.previewUrl}
+                                  alt={img.name}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                                <span
+                                  className={`absolute bottom-0 right-0 rounded-tl-sm px-1 font-mono text-[9px] leading-tight ${
+                                    idx === selectedIdx
+                                      ? 'bg-[#E59F3D] font-semibold text-[#0B0D10]'
+                                      : 'bg-[#0B0D10]/85 text-[#C4CBD8]'
+                                  }`}
+                                >
+                                  {idx + 1}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div className="p-4 space-y-2.5">
                         <div>
                           <h3 className="font-display text-base font-semibold text-[#F1F3F7] truncate">
                             {char.name}
                           </h3>
-                          <p className="mt-0.5 text-xs text-[#9BA3B4] line-clamp-2">
-                            {char.description || 'No reference label set'}
+                          <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[#9BA3B4] line-clamp-3">
+                            {char.description || 'No description set'}
                           </p>
-                          <p className="mt-1 font-mono text-[11px] text-[#6E7789]">
-                            {[char.image ? 'Image' : null, char.audio ? 'Voice WAV/Audio' : null]
+                          <p className="mt-1.5 font-mono text-[11px] text-[#6E7789]">
+                            {[
+                              charImages.length > 1
+                                ? `${charImages.length} images`
+                                : charImages.length === 1
+                                  ? '1 image'
+                                  : null,
+                              char.audio ? 'Voice WAV/Audio' : null,
+                            ]
                               .filter(Boolean)
                               .join(' · ')}
                           </p>
@@ -502,7 +871,7 @@ export function CharactersView({
                     <div className="flex items-center justify-between gap-2 border-t border-[#222732] bg-[#0E1116] px-4 py-2.5">
                       <button
                         type="button"
-                        onClick={() => handleApply(char)}
+                        onClick={() => handleApply(char, selectedIdx)}
                         className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] whitespace-nowrap"
                       >
                         {feedback?.ok ? (
@@ -510,7 +879,9 @@ export function CharactersView({
                         ) : (
                           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
-                        Add to Compose
+                        {charImages.length > 1
+                          ? `Add #${selectedIdx + 1} to Compose`
+                          : 'Add to Compose'}
                       </button>
 
                       <div className="flex items-center gap-1">

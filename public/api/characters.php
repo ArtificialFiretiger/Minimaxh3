@@ -6,6 +6,8 @@ header('Cache-Control: no-store');
 
 const H3_CHAR_MAX_IMAGE_BYTES = 26214400; // 25 MB
 const H3_CHAR_MAX_AUDIO_BYTES = 36700160; // 35 MB
+const H3_CHAR_MAX_IMAGES = 9;
+const H3_CHAR_MAX_DESC_CHARS = 2000;
 
 function jsonResponse(int $status, array $payload): void {
     http_response_code($status);
@@ -221,16 +223,85 @@ function readCharacterMeta(string $metaPath): ?array {
     return is_array($decoded) ? $decoded : null;
 }
 
-function formatCharacterResponse(array $meta, string $assetsDir, string $basePath): array {
-    $imageOut = null;
+function isAllowedAssetFilename(string $name): bool {
+    return (bool)preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/', $name);
+}
+
+function getStoredCharacterImages(?array $meta): array {
+    if (!is_array($meta)) {
+        return [];
+    }
+    if (array_key_exists('images', $meta) && is_array($meta['images'])) {
+        $out = [];
+        foreach ($meta['images'] as $item) {
+            if (is_array($item) && !empty($item['file']) && isAllowedAssetFilename((string)$item['file'])) {
+                $out[] = $item;
+            }
+        }
+        return $out;
+    }
+    if (is_array($meta['image'] ?? null) && !empty($meta['image']['file']) && isAllowedAssetFilename((string)$meta['image']['file'])) {
+        return [$meta['image']];
+    }
+    return [];
+}
+
+function collectStoredCharacterImageFiles(?array $meta): array {
+    if (!is_array($meta)) {
+        return [];
+    }
+    $files = [];
     if (is_array($meta['image'] ?? null) && !empty($meta['image']['file'])) {
-        $assetFile = (string)$meta['image']['file'];
-        if (preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/', $assetFile) && is_file($assetsDir . '/' . $assetFile)) {
-            $imageOut = [
+        $f = (string)$meta['image']['file'];
+        if (isAllowedAssetFilename($f)) {
+            $files[$f] = true;
+        }
+    }
+    if (array_key_exists('images', $meta) && is_array($meta['images'])) {
+        foreach ($meta['images'] as $item) {
+            if (is_array($item) && !empty($item['file'])) {
+                $f = (string)$item['file'];
+                if (isAllowedAssetFilename($f)) {
+                    $files[$f] = true;
+                }
+            }
+        }
+    }
+    return array_keys($files);
+}
+
+function extractCharacterAssetFilenameFromUrl(string $rawUrl): ?string {
+    $trimmed = trim($rawUrl);
+    if ($trimmed === '') {
+        return null;
+    }
+    $pathname = parse_url($trimmed, PHP_URL_PATH);
+    if (!is_string($pathname) || $pathname === '') {
+        return null;
+    }
+    $marker = '/characters/assets/';
+    $pos = strpos($pathname, $marker);
+    if ($pos === false) {
+        return null;
+    }
+    $tail = substr($pathname, $pos + strlen($marker));
+    if ($tail === '' || str_contains($tail, '/') || str_contains($tail, '\\')) {
+        return null;
+    }
+    $decoded = rawurldecode($tail);
+    return isAllowedAssetFilename($decoded) ? $decoded : null;
+}
+
+function formatCharacterResponse(array $meta, string $assetsDir, string $basePath): array {
+    $imagesOut = [];
+    foreach (getStoredCharacterImages($meta) as $imgMeta) {
+        $assetFile = (string)$imgMeta['file'];
+        if (is_file($assetsDir . '/' . $assetFile)) {
+            $imagesOut[] = [
                 'url' => $basePath . '/characters/assets/' . rawurlencode($assetFile),
-                'name' => (string)($meta['image']['name'] ?? $assetFile),
-                'type' => (string)($meta['image']['type'] ?? 'image/png'),
-                'size' => (int)($meta['image']['size'] ?? @filesize($assetsDir . '/' . $assetFile) ?: 0),
+                'name' => (string)($imgMeta['name'] ?? $assetFile),
+                'type' => (string)($imgMeta['type'] ?? 'image/png'),
+                'size' => (int)($imgMeta['size'] ?? @filesize($assetsDir . '/' . $assetFile) ?: 0),
             ];
         }
     }
@@ -238,7 +309,7 @@ function formatCharacterResponse(array $meta, string $assetsDir, string $basePat
     $audioOut = null;
     if (is_array($meta['audio'] ?? null) && !empty($meta['audio']['file'])) {
         $assetFile = (string)$meta['audio']['file'];
-        if (preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,110}$/', $assetFile) && is_file($assetsDir . '/' . $assetFile)) {
+        if (isAllowedAssetFilename($assetFile) && is_file($assetsDir . '/' . $assetFile)) {
             $audioOut = [
                 'url' => $basePath . '/characters/assets/' . rawurlencode($assetFile),
                 'name' => (string)($meta['audio']['name'] ?? $assetFile),
@@ -254,7 +325,8 @@ function formatCharacterResponse(array $meta, string $assetsDir, string $basePat
         'description' => (string)($meta['description'] ?? ''),
         'createdAt' => (string)($meta['createdAt'] ?? gmdate('c')),
         'updatedAt' => (string)($meta['updatedAt'] ?? gmdate('c')),
-        'image' => $imageOut,
+        'image' => $imagesOut[0] ?? null,
+        'images' => $imagesOut,
         'audio' => $audioOut,
     ];
 }
@@ -269,7 +341,9 @@ function deleteCharacterRecord(string $metaDir, string $assetsDir, string $id): 
         jsonResponse(404, ['error' => 'Character not found.']);
     }
 
-    unlinkConfinedAsset($assetsDir, $existing['image']['file'] ?? null);
+    foreach (collectStoredCharacterImageFiles($existing) as $imgFile) {
+        unlinkConfinedAsset($assetsDir, $imgFile);
+    }
     unlinkConfinedAsset($assetsDir, $existing['audio']['file'] ?? null);
     @unlink($metaPath);
     jsonResponse(200, ['deleted' => $id]);
@@ -338,7 +412,9 @@ if ($method === 'POST') {
     $name = function_exists('mb_substr') ? mb_substr($name, 0, 120) : substr($name, 0, 120);
 
     $description = trim((string)($body['description'] ?? ''));
-    $description = function_exists('mb_substr') ? mb_substr($description, 0, 400) : substr($description, 0, 400);
+    $description = function_exists('mb_substr')
+        ? mb_substr($description, 0, H3_CHAR_MAX_DESC_CHARS)
+        : substr($description, 0, H3_CHAR_MAX_DESC_CHARS);
 
     $metaPath = $metaDir . '/' . $id . '.json';
     $existing = readCharacterMeta($metaPath);
@@ -348,33 +424,92 @@ if ($method === 'POST') {
     $createdAt = ($existing['createdAt'] ?? null)
         ?: (($createdAtRaw !== '' && strtotime($createdAtRaw) !== false) ? $createdAtRaw : $now);
 
+    $existingImgByFile = [];
+    foreach (getStoredCharacterImages($existing) as $imgMeta) {
+        $existingImgByFile[(string)$imgMeta['file']] = $imgMeta;
+    }
+    if (is_array($existing['image'] ?? null) && !empty($existing['image']['file'])) {
+        $legacyFile = (string)$existing['image']['file'];
+        if (isAllowedAssetFilename($legacyFile)) {
+            $existingImgByFile[$legacyFile] = $existing['image'];
+        }
+    }
+
     $keepImage = !empty($body['keepImage']);
     $keepAudio = !empty($body['keepAudio']);
-    $newImageMeta = null;
+    $newImagesMeta = [];
+    $keptImageFiles = [];
     $newAudioMeta = null;
     $createdFiles = [];
     $filesToDeleteAfter = [];
 
     try {
-        // Resolve image slot
-        if (is_array($body['image'] ?? null) && !empty($body['image']['dataUrl'])) {
+        // Resolve image slots (multi-image preferred, legacy single-image fallback)
+        if (array_key_exists('images', $body) && is_array($body['images'])) {
+            if (count($body['images']) > H3_CHAR_MAX_IMAGES) {
+                throw new RuntimeException('Characters can have at most ' . H3_CHAR_MAX_IMAGES . ' reference images.');
+            }
+            foreach ($body['images'] as $entry) {
+                if (!is_array($entry)) {
+                    throw new RuntimeException('Invalid character image entry.');
+                }
+                if (is_string($entry['keepServerUrl'] ?? null) && trim($entry['keepServerUrl']) !== '') {
+                    $keptFile = extractCharacterAssetFilenameFromUrl($entry['keepServerUrl']);
+                    if ($keptFile === null || !isset($existingImgByFile[$keptFile])) {
+                        throw new RuntimeException('Referenced character image does not belong to this character.');
+                    }
+                    if (!isset($keptImageFiles[$keptFile])) {
+                        $keptImageFiles[$keptFile] = true;
+                        $newImagesMeta[] = $existingImgByFile[$keptFile];
+                    }
+                } elseif (is_string($entry['dataUrl'] ?? null) && trim($entry['dataUrl']) !== '') {
+                    $decoded = decodeImageDataUrl($entry);
+                    $savedFile = writeAssetFile($assetsDir, $id, 'image', $decoded);
+                    $createdFiles[] = $savedFile;
+                    $newImagesMeta[] = [
+                        'file' => $savedFile,
+                        'name' => $decoded['name'],
+                        'type' => $decoded['mime'],
+                        'size' => $decoded['size'],
+                    ];
+                } else {
+                    throw new RuntimeException('Each character image must include image data or a valid saved URL.');
+                }
+            }
+            foreach (array_keys($existingImgByFile) as $oldFile) {
+                if (!isset($keptImageFiles[$oldFile])) {
+                    $filesToDeleteAfter[] = $oldFile;
+                }
+            }
+        } elseif (is_array($body['image'] ?? null) && !empty($body['image']['dataUrl'])) {
             $decoded = decodeImageDataUrl($body['image']);
             $savedFile = writeAssetFile($assetsDir, $id, 'image', $decoded);
             $createdFiles[] = $savedFile;
-            $newImageMeta = [
-                'file' => $savedFile,
-                'name' => $decoded['name'],
-                'type' => $decoded['mime'],
-                'size' => $decoded['size'],
+            $newImagesMeta = [
+                [
+                    'file' => $savedFile,
+                    'name' => $decoded['name'],
+                    'type' => $decoded['mime'],
+                    'size' => $decoded['size'],
+                ],
             ];
-            if (!empty($existing['image']['file'])) {
-                $filesToDeleteAfter[] = (string)$existing['image']['file'];
+            foreach (array_keys($existingImgByFile) as $oldFile) {
+                $filesToDeleteAfter[] = $oldFile;
             }
-        } elseif ($keepImage && is_array($existing['image'] ?? null) && !empty($existing['image']['file'])) {
-            $newImageMeta = $existing['image'];
+        } elseif ($keepImage && count($existingImgByFile) > 0) {
+            $legacyImgs = getStoredCharacterImages($existing);
+            $newImagesMeta = count($legacyImgs) > 0 ? $legacyImgs : array_slice(array_values($existingImgByFile), 0, 1);
+            foreach ($newImagesMeta as $keptImg) {
+                $keptImageFiles[(string)$keptImg['file']] = true;
+            }
+            foreach (array_keys($existingImgByFile) as $oldFile) {
+                if (!isset($keptImageFiles[$oldFile])) {
+                    $filesToDeleteAfter[] = $oldFile;
+                }
+            }
         } else {
-            if (!empty($existing['image']['file'])) {
-                $filesToDeleteAfter[] = (string)$existing['image']['file'];
+            foreach (array_keys($existingImgByFile) as $oldFile) {
+                $filesToDeleteAfter[] = $oldFile;
             }
         }
 
@@ -400,7 +535,7 @@ if ($method === 'POST') {
             }
         }
 
-        if ($newImageMeta === null && $newAudioMeta === null) {
+        if (count($newImagesMeta) === 0 && $newAudioMeta === null) {
             throw new RuntimeException('Character must include at least an image or voice audio clip.');
         }
 
@@ -410,7 +545,8 @@ if ($method === 'POST') {
             'description' => $description,
             'createdAt' => (string)$createdAt,
             'updatedAt' => $now,
-            'image' => $newImageMeta,
+            'image' => $newImagesMeta[0] ?? null,
+            'images' => $newImagesMeta,
             'audio' => $newAudioMeta,
         ];
 

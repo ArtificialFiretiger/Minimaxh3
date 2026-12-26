@@ -36,6 +36,7 @@ export interface CharacterProfile {
   createdAt: string;
   updatedAt: string;
   image: LocalMediaFile | null;
+  images?: LocalMediaFile[];
   audio: LocalMediaFile | null;
 }
 

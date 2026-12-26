@@ -6,7 +6,7 @@ Web studio for composing, queuing, monitoring, and archiving **MiniMax H3** vide
 
 - **Structured H3 Prompt Builder** (`src/lib/h3PromptBuilder.ts`): Auto-builds full MiniMax H3 prompts client-side (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with frame anchors (`<Picture N>`), character tags (`<Subject N>`), voice bindings (`<Audio N>`), and verbatim dialogue tags (`<d>[Language] ...</d>`).
 - **Dialogue Editor & Camera/Action Presets**: Multi-speaker dialogue editor with delivery cues and strict verbatim bounds to prevent unscripted speech, plus 20 one-click camera movement and physical action prompt snippets.
-- **Character Library**: Save reusable character profiles (portrait image + optional reference voice clip) on the server (`/characters`), then attach paired `Ref N + Voice N` slots in one click.
+- **Character Library**: Save reusable character profiles (up to **9 reference images**, a multi-line description up to 2,000 characters, and an optional reference voice clip) on the server (`/characters`, `.h3char.json` export/import bundles). When adding a multi-image character to Compose, pick the single reference image you want to load (paired with `Voice N` when present).
 - **Sets Library**: Save reusable set and location images on the server (`/sets`, `.h3set.json` export/import bundles), and click any set thumbnail or button in the **Sets** tab or Compose Keyframes bar to populate the **First Frame** (`startFrame`).
 - **Dual API Endpoints**:
   - **Gradio / Kaggle H3**: Connects directly to a Cloudflare-tunneled `run_h3.py` Gradio server with live `/aiq_progress` polling, LoRA metadata lookups, and stop/resume support.

@@ -470,6 +470,9 @@ interface StoredCharacterAssetMeta {
   size: number;
 }
 
+const MAX_CHAR_IMAGES = 9;
+const MAX_CHAR_DESCRIPTION_CHARS = 2000;
+
 interface StoredCharacterMeta {
   id: string;
   name: string;
@@ -477,7 +480,62 @@ interface StoredCharacterMeta {
   createdAt: string;
   updatedAt: string;
   image: StoredCharacterAssetMeta | null;
+  images?: StoredCharacterAssetMeta[];
   audio: StoredCharacterAssetMeta | null;
+}
+
+function getStoredCharacterImages(meta: StoredCharacterMeta | null | undefined): StoredCharacterAssetMeta[] {
+  if (!meta) return [];
+  if (Array.isArray(meta.images)) {
+    return meta.images.filter(
+      (item): item is StoredCharacterAssetMeta =>
+        Boolean(item && typeof item === 'object' && typeof item.file === 'string' && isAllowedCharacterAssetName(item.file))
+    );
+  }
+  if (meta.image && typeof meta.image.file === 'string' && isAllowedCharacterAssetName(meta.image.file)) {
+    return [meta.image];
+  }
+  return [];
+}
+
+function collectStoredCharacterImageFiles(meta: StoredCharacterMeta | null | undefined): string[] {
+  if (!meta) return [];
+  const files = new Set<string>();
+  if (meta.image && typeof meta.image.file === 'string' && isAllowedCharacterAssetName(meta.image.file)) {
+    files.add(meta.image.file);
+  }
+  if (Array.isArray(meta.images)) {
+    for (const item of meta.images) {
+      if (item && typeof item.file === 'string' && isAllowedCharacterAssetName(item.file)) {
+        files.add(item.file);
+      }
+    }
+  }
+  return Array.from(files);
+}
+
+function extractCharacterAssetFilenameFromUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let pathname = '';
+  try {
+    pathname = new URL(trimmed, 'http://local').pathname;
+  } catch {
+    return null;
+  }
+  const marker = '/characters/assets/';
+  const idx = pathname.indexOf(marker);
+  if (idx === -1) return null;
+  const tail = pathname.slice(idx + marker.length);
+  if (!tail || tail.includes('/') || tail.includes('\\')) return null;
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(tail);
+  } catch {
+    return null;
+  }
+  if (!isAllowedCharacterAssetName(decoded)) return null;
+  return decoded;
 }
 
 const AUDIO_MIME_TO_EXT: Record<string, string> = {
@@ -681,7 +739,14 @@ async function writeCharacterAssetFile(
   if (!destPath.startsWith(CHARACTERS_ASSETS_DIR + path.sep)) {
     throw new Error('Invalid asset path.');
   }
-  await fs.writeFile(destPath, decoded.bytes);
+  const tmpPath = path.resolve(CHARACTERS_ASSETS_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+  await fs.writeFile(tmpPath, decoded.bytes);
+  try {
+    await fs.rename(tmpPath, destPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
   return filename;
 }
 
@@ -699,17 +764,17 @@ async function readCharacterMeta(id: string): Promise<StoredCharacterMeta | null
 }
 
 async function formatCharacterResponse(meta: StoredCharacterMeta) {
-  let imageOut: { url: string; name: string; type: string; size: number } | null = null;
-  if (meta.image && isAllowedCharacterAssetName(meta.image.file)) {
+  const imagesOut: Array<{ url: string; name: string; type: string; size: number }> = [];
+  for (const imgMeta of getStoredCharacterImages(meta)) {
     try {
-      const stat = await fs.stat(path.join(CHARACTERS_ASSETS_DIR, meta.image.file));
+      const stat = await fs.stat(path.join(CHARACTERS_ASSETS_DIR, imgMeta.file));
       if (stat.isFile()) {
-        imageOut = {
-          url: `/characters/assets/${encodeURIComponent(meta.image.file)}`,
-          name: meta.image.name || meta.image.file,
-          type: meta.image.type || 'image/png',
-          size: meta.image.size || stat.size,
-        };
+        imagesOut.push({
+          url: `/characters/assets/${encodeURIComponent(imgMeta.file)}`,
+          name: imgMeta.name || imgMeta.file,
+          type: imgMeta.type || 'image/png',
+          size: imgMeta.size || stat.size,
+        });
       }
     } catch {
       // missing asset
@@ -739,7 +804,8 @@ async function formatCharacterResponse(meta: StoredCharacterMeta) {
     description: meta.description || '',
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
-    image: imageOut,
+    image: imagesOut[0] ?? null,
+    images: imagesOut,
     audio: audioOut,
   };
 }
@@ -1168,7 +1234,7 @@ async function startServer() {
   app.use('/api/fetch-media', express.json({ limit: '64kb' }));
   app.use('/api/videos/refs', express.json({ limit: '120mb' }));
   app.use('/api/videos', express.json({ limit: '6mb' }));
-  app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '70mb' }));
+  app.use(['/api/characters', '/h3minimax/api/characters'], express.json({ limit: '120mb' }));
   app.use(['/api/sets', '/h3minimax/api/sets'], express.json({ limit: '40mb' }));
   app.use(['/api/pruna', '/h3minimax/api/pruna'], express.json({ limit: '65mb' }));
 
@@ -1588,7 +1654,7 @@ async function startServer() {
         return;
       }
       await Promise.all([
-        unlinkConfinedCharacterAsset(existing.image?.file),
+        ...collectStoredCharacterImageFiles(existing).map((f) => unlinkConfinedCharacterAsset(f)),
         unlinkConfinedCharacterAsset(existing.audio?.file),
         fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
       ]);
@@ -1608,7 +1674,9 @@ async function startServer() {
     }
 
     const description =
-      typeof body.description === 'string' ? body.description.trim().slice(0, 400) : '';
+      typeof body.description === 'string'
+        ? body.description.trim().slice(0, MAX_CHAR_DESCRIPTION_CHARS)
+        : '';
 
     await ensureCharacterDirs();
     const existing = await readCharacterMeta(id);
@@ -1618,31 +1686,91 @@ async function startServer() {
       existing?.createdAt ||
       (rawCreated && !Number.isNaN(Date.parse(rawCreated)) ? rawCreated : now);
 
+    const existingImgByFile = new Map<string, StoredCharacterAssetMeta>();
+    for (const imgMeta of getStoredCharacterImages(existing)) {
+      existingImgByFile.set(imgMeta.file, imgMeta);
+    }
+    if (existing?.image?.file && isAllowedCharacterAssetName(existing.image.file)) {
+      existingImgByFile.set(existing.image.file, existing.image);
+    }
+
     const keepImage = Boolean(body.keepImage);
     const keepAudio = Boolean(body.keepAudio);
-    let newImageMeta: StoredCharacterAssetMeta | null = null;
+    let newImagesMeta: StoredCharacterAssetMeta[] = [];
     let newAudioMeta: StoredCharacterAssetMeta | null = null;
+    const keptImageFiles = new Set<string>();
     const createdFiles: string[] = [];
     const filesToDeleteAfter: string[] = [];
 
     try {
-      if (body.image && typeof body.image === 'object' && body.image.dataUrl) {
+      if (Array.isArray(body.images)) {
+        if (body.images.length > MAX_CHAR_IMAGES) {
+          throw new Error(`Characters can have at most ${MAX_CHAR_IMAGES} reference images.`);
+        }
+        for (const entry of body.images) {
+          if (!entry || typeof entry !== 'object') {
+            throw new Error('Invalid character image entry.');
+          }
+          const imgEntry = entry as { keepServerUrl?: unknown; dataUrl?: unknown; name?: unknown };
+          if (typeof imgEntry.keepServerUrl === 'string' && imgEntry.keepServerUrl.trim()) {
+            const keptFile = extractCharacterAssetFilenameFromUrl(imgEntry.keepServerUrl);
+            const matched = keptFile ? existingImgByFile.get(keptFile) : undefined;
+            if (!keptFile || !matched) {
+              throw new Error('Referenced character image does not belong to this character.');
+            }
+            if (!keptImageFiles.has(keptFile)) {
+              keptImageFiles.add(keptFile);
+              newImagesMeta.push(matched);
+            }
+          } else if (typeof imgEntry.dataUrl === 'string' && imgEntry.dataUrl.trim()) {
+            const decoded = decodeCharacterImageDataUrl(imgEntry);
+            const savedFile = await writeCharacterAssetFile(id, 'image', decoded);
+            createdFiles.push(savedFile);
+            newImagesMeta.push({
+              file: savedFile,
+              name: decoded.name,
+              type: decoded.mime,
+              size: decoded.size,
+            });
+          } else {
+            throw new Error('Each character image must include image data or a valid saved URL.');
+          }
+        }
+        for (const oldFile of existingImgByFile.keys()) {
+          if (!keptImageFiles.has(oldFile)) {
+            filesToDeleteAfter.push(oldFile);
+          }
+        }
+      } else if (body.image && typeof body.image === 'object' && body.image.dataUrl) {
         const decoded = decodeCharacterImageDataUrl(body.image);
         const savedFile = await writeCharacterAssetFile(id, 'image', decoded);
         createdFiles.push(savedFile);
-        newImageMeta = {
-          file: savedFile,
-          name: decoded.name,
-          type: decoded.mime,
-          size: decoded.size,
-        };
-        if (existing?.image?.file) {
-          filesToDeleteAfter.push(existing.image.file);
+        newImagesMeta = [
+          {
+            file: savedFile,
+            name: decoded.name,
+            type: decoded.mime,
+            size: decoded.size,
+          },
+        ];
+        for (const oldFile of existingImgByFile.keys()) {
+          filesToDeleteAfter.push(oldFile);
         }
-      } else if (keepImage && existing?.image?.file) {
-        newImageMeta = existing.image;
-      } else if (existing?.image?.file) {
-        filesToDeleteAfter.push(existing.image.file);
+      } else if (keepImage && existingImgByFile.size > 0) {
+        const legacyImgs = getStoredCharacterImages(existing);
+        newImagesMeta = legacyImgs.length > 0 ? legacyImgs : Array.from(existingImgByFile.values()).slice(0, 1);
+        for (const img of newImagesMeta) {
+          keptImageFiles.add(img.file);
+        }
+        for (const oldFile of existingImgByFile.keys()) {
+          if (!keptImageFiles.has(oldFile)) {
+            filesToDeleteAfter.push(oldFile);
+          }
+        }
+      } else {
+        for (const oldFile of existingImgByFile.keys()) {
+          filesToDeleteAfter.push(oldFile);
+        }
       }
 
       if (body.audio && typeof body.audio === 'object' && body.audio.dataUrl) {
@@ -1664,7 +1792,7 @@ async function startServer() {
         filesToDeleteAfter.push(existing.audio.file);
       }
 
-      if (!newImageMeta && !newAudioMeta) {
+      if (newImagesMeta.length === 0 && !newAudioMeta) {
         throw new Error('Character must include at least an image or voice audio clip.');
       }
 
@@ -1674,7 +1802,8 @@ async function startServer() {
         description,
         createdAt,
         updatedAt: now,
-        image: newImageMeta,
+        image: newImagesMeta[0] ?? null,
+        images: newImagesMeta,
         audio: newAudioMeta,
       };
 
@@ -1682,7 +1811,14 @@ async function startServer() {
       if (!metaPath.startsWith(CHARACTERS_META_DIR + path.sep)) {
         throw new Error('Invalid character metadata path.');
       }
-      await fs.writeFile(metaPath, JSON.stringify(record, null, 2), 'utf8');
+      const tmpMetaPath = path.resolve(CHARACTERS_META_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+      await fs.writeFile(tmpMetaPath, JSON.stringify(record, null, 2), 'utf8');
+      try {
+        await fs.rename(tmpMetaPath, metaPath);
+      } catch (err) {
+        await fs.unlink(tmpMetaPath).catch(() => {});
+        throw err;
+      }
 
       await Promise.all(filesToDeleteAfter.map((f) => unlinkConfinedCharacterAsset(f)));
 
@@ -1707,7 +1843,7 @@ async function startServer() {
       return;
     }
     await Promise.all([
-      unlinkConfinedCharacterAsset(existing.image?.file),
+      ...collectStoredCharacterImageFiles(existing).map((f) => unlinkConfinedCharacterAsset(f)),
       unlinkConfinedCharacterAsset(existing.audio?.file),
       fs.unlink(path.join(CHARACTERS_META_DIR, `${id}.json`)).catch(() => {}),
     ]);

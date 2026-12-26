@@ -31,6 +31,7 @@ import { buildH3FinalPrompt } from './lib/h3PromptBuilder';
 import {
   cloneLocalMedia,
   deleteCharacterFromServer,
+  getCharacterImages,
   loadAndSyncCharacters,
   saveCharacterToServer,
 } from './lib/characterStore';
@@ -1541,11 +1542,29 @@ export default function App() {
   }, []);
 
   const handleApplyCharacter = useCallback(
-    (character: CharacterProfile): { ok: boolean; message: string } => {
+    (character: CharacterProfile, imageIndex = 0): { ok: boolean; message: string } => {
+      const charImages = getCharacterImages(character);
       const currentRefsCount = media.references.filter(Boolean).length;
       const currentVoicesCount = media.voices.filter(Boolean).length;
       const rawLabels = params.referenceLabels.split(',').map((s) => s.trim());
-      const charLabel = (character.description || character.name).trim();
+
+      const safeImageIndex =
+        charImages.length > 0
+          ? Math.min(Math.max(0, imageIndex), charImages.length - 1)
+          : 0;
+      const selectedImage = charImages.length > 0 ? charImages[safeImageIndex] : null;
+      const imgSuffix = charImages.length > 1 ? ` (image #${safeImageIndex + 1})` : '';
+
+      // Collapse multi-line character descriptions to a concise single-line label for comma-separated referenceLabels
+      const firstLineDesc = (character.description || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
+      const sanitizedLabelSource = (firstLineDesc || character.name).replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+      const charLabel =
+        sanitizedLabelSource.length > 80
+          ? `${sanitizedLabelSource.slice(0, 77).trimEnd()}...`
+          : sanitizedLabelSource;
 
       const buildUpdatedLabels = (
         nextRefs: Array<LocalMediaFile | null>,
@@ -1569,10 +1588,13 @@ export default function App() {
             compacted.push(labelsBySlot.get(slot) || '');
           }
         }
-        return compacted.filter((l, i) => Boolean(l) || i < compacted.length - 1).join(', ').replace(/,\s*$/, '');
+        return compacted
+          .filter((l, i) => Boolean(l) || i < compacted.length - 1)
+          .join(', ')
+          .replace(/,\s*$/, '');
       };
 
-      if (character.image && character.audio) {
+      if (selectedImage && character.audio) {
         if (currentVoicesCount >= 3) {
           return { ok: false, message: 'All 3 voice slots are full. Clear a voice slot first.' };
         }
@@ -1580,7 +1602,7 @@ export default function App() {
           return { ok: false, message: 'All 9 reference image slots are full.' };
         }
 
-        // Pair Ref N + Voice N in the first slot (0..2) where both are free so existing cast indices stay stable
+        // Pair selected image + Voice N in the first slot (0..2) where both are free
         const pairedSlot = [0, 1, 2].find(
           (i) => media.references[i] === null && media.voices[i] === null
         );
@@ -1592,7 +1614,7 @@ export default function App() {
         }
 
         const nextRefs = [...media.references];
-        nextRefs[pairedSlot] = cloneLocalMedia(character.image)!;
+        nextRefs[pairedSlot] = cloneLocalMedia(selectedImage)!;
 
         const nextVoices = [...media.voices];
         nextVoices[pairedSlot] = cloneLocalMedia(character.audio)!;
@@ -1610,17 +1632,17 @@ export default function App() {
         }));
         return {
           ok: true,
-          message: `Added ${character.name} to Ref ${pairedSlot + 1} + Voice ${pairedSlot + 1}.`,
+          message: `Added ${character.name}${imgSuffix} to Ref ${pairedSlot + 1} + Voice ${pairedSlot + 1}.`,
         };
       }
 
-      if (character.image) {
+      if (selectedImage) {
         const emptyRefSlot = media.references.findIndex((r) => r === null);
         if (emptyRefSlot === -1) {
           return { ok: false, message: 'All 9 reference image slots are full.' };
         }
         const nextRefs = [...media.references];
-        nextRefs[emptyRefSlot] = cloneLocalMedia(character.image)!;
+        nextRefs[emptyRefSlot] = cloneLocalMedia(selectedImage)!;
 
         const finalLabels = buildUpdatedLabels(nextRefs, emptyRefSlot, charLabel);
 
@@ -1631,7 +1653,7 @@ export default function App() {
         }));
         return {
           ok: true,
-          message: `Added ${character.name} to Ref ${emptyRefSlot + 1}.`,
+          message: `Added ${character.name}${imgSuffix} to Ref ${emptyRefSlot + 1}.`,
         };
       }
 
