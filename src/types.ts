@@ -1,4 +1,4 @@
-export type ActiveTab = 'compose' | 'monitor' | 'characters' | 'sets' | 'library' | 'schema';
+export type ActiveTab = 'compose' | 'monitor' | 'characters' | 'sets' | 'library' | 'timeline' | 'schema';
 
 export type ApiProvider = 'gradio' | 'pruna';
 
@@ -142,6 +142,20 @@ export interface ServerVideoRecord {
   sourceUrl: string;
   params?: GenerationParams | null;
   refs?: ArchivedGenerationMedia | null;
+}
+
+export interface TimelineClip {
+  id: string;
+  sourceKey: string;
+  title: string;
+  prompt: string;
+  videoUrl: string;
+  thumbnailUrl: string | null;
+  durationSec: number;
+  trimStart: number;
+  trimEnd: number | null;
+  muted: boolean;
+  addedAt: string;
 }
 
 export interface JobRecord {

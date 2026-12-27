@@ -20,6 +20,7 @@ import type {
   ServerVideoRecord,
   SetProfile,
   StatusLogEntry,
+  TimelineClip,
 } from './types';
 import {
   DEFAULT_ENDPOINT_URL,
@@ -82,6 +83,7 @@ import { MonitorPanel } from './components/MonitorPanel';
 import { CharactersView } from './components/CharactersView';
 import { SetsView } from './components/SetsView';
 import { LibraryView } from './components/LibraryView';
+import { TimelineView } from './components/TimelineView';
 import { SchemaView } from './components/SchemaView';
 import { EndpointModal } from './components/EndpointModal';
 
@@ -166,6 +168,34 @@ function readStoredJobs(): JobRecord[] {
   } catch {
     return [];
   }
+}
+
+function readStoredTimelineClips(): TimelineClip[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.timelineClips);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is TimelineClip =>
+        Boolean(
+          item &&
+            typeof item === 'object' &&
+            typeof item.id === 'string' &&
+            typeof item.videoUrl === 'string' &&
+            item.videoUrl.trim()
+        )
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseDurationSecondsHint(raw: string | undefined): number {
+  if (!raw) return 5;
+  const match = raw.match(/(\d+(?:\.\d+)?)/);
+  const val = match ? Number(match[1]) : 5;
+  return Number.isFinite(val) && val > 0.2 ? val : 5;
 }
 
 function readStoredDraft(): GenerationParams {
@@ -269,6 +299,9 @@ export default function App() {
   const [serverVideos, setServerVideos] = useState<ServerVideoRecord[]>([]);
   const [serverVideosLoading, setServerVideosLoading] = useState<boolean>(false);
   const [serverVideosError, setServerVideosError] = useState<string | null>(null);
+  const [timelineClips, setTimelineClips] = useState<TimelineClip[]>(() =>
+    readStoredTimelineClips()
+  );
   const pullingUrlsRef = useRef<Set<string>>(new Set());
 
   // Refs synced with latest state for stable timers/callbacks
@@ -375,6 +408,90 @@ export default function App() {
       // storage unavailable
     }
   }, [params]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.timelineClips, JSON.stringify(timelineClips));
+    } catch {
+      // storage unavailable
+    }
+  }, [timelineClips]);
+
+  const handleAddServerVideoToTimeline = useCallback((video: ServerVideoRecord) => {
+    const clip: TimelineClip = {
+      id: makeId('clip'),
+      sourceKey: `srv:${video.name}`,
+      title: video.name,
+      prompt: video.prompt || '',
+      videoUrl: video.url,
+      thumbnailUrl: video.thumbnailUrl || null,
+      durationSec: parseDurationSecondsHint(video.params?.duration),
+      trimStart: 0,
+      trimEnd: null,
+      muted: false,
+      addedAt: new Date().toISOString(),
+    };
+    setTimelineClips((prev) => [...prev, clip]);
+  }, []);
+
+  const handleAddJobVideoToTimeline = useCallback((job: JobRecord) => {
+    const videoUrl = job.serverVideoUrl || job.videoUrl;
+    if (!videoUrl) return;
+    const clip: TimelineClip = {
+      id: makeId('clip'),
+      sourceKey: `job:${job.id}`,
+      title: job.params.scene?.trim().slice(0, 64) || 'Generated clip',
+      prompt: job.params.scene || '',
+      videoUrl,
+      thumbnailUrl: job.thumbnailUrl || null,
+      durationSec: parseDurationSecondsHint(job.params.duration),
+      trimStart: 0,
+      trimEnd: null,
+      muted: false,
+      addedAt: new Date().toISOString(),
+    };
+    setTimelineClips((prev) => [...prev, clip]);
+  }, []);
+
+  const handleUpdateTimelineClip = useCallback((id: string, patch: Partial<TimelineClip>) => {
+    setTimelineClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }, []);
+
+  const handleReorderTimelineClips = useCallback((fromIndex: number, toIndex: number) => {
+    setTimelineClips((prev) => {
+      if (fromIndex < 0 || toIndex < 0 || fromIndex >= prev.length || toIndex >= prev.length) {
+        return prev;
+      }
+      if (fromIndex === toIndex) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleDuplicateTimelineClip = useCallback((id: string) => {
+    setTimelineClips((prev) => {
+      const idx = prev.findIndex((c) => c.id === id);
+      if (idx === -1) return prev;
+      const copy: TimelineClip = {
+        ...prev[idx],
+        id: makeId('clip'),
+        addedAt: new Date().toISOString(),
+      };
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  }, []);
+
+  const handleRemoveTimelineClip = useCallback((id: string) => {
+    setTimelineClips((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  const handleClearTimeline = useCallback(() => {
+    setTimelineClips([]);
+  }, []);
 
   // Keep Final H3 Prompt auto-synced unless the user switched into manual edit mode
   useEffect(() => {
@@ -2130,7 +2247,7 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={(tab) => {
           setActiveTab(tab);
-          if (tab === 'library') {
+          if (tab === 'library' || tab === 'timeline') {
             refreshServerVideos();
           }
         }}
@@ -2140,6 +2257,7 @@ export default function App() {
         charactersCount={characters.length}
         setsCount={sets.length}
         libraryCount={serverVideos.length > 0 ? serverVideos.length : jobs.length}
+        timelineCount={timelineClips.length}
         onOpenEndpointModal={() => setEndpointModalOpen(true)}
       />
 
@@ -2303,6 +2421,9 @@ export default function App() {
             onServerThumbnailSaved={handleServerThumbnailSaved}
             onWatchServerVideo={handleWatchServerVideo}
             onRemixServerVideo={handleRemixServerVideo}
+            onAddServerVideoToTimeline={handleAddServerVideoToTimeline}
+            onAddJobToTimeline={handleAddJobVideoToTimeline}
+            onOpenTimeline={() => setActiveTab('timeline')}
             onSnapshotStartFrame={handleSnapshotStartFrame}
             onWatch={handleWatchJob}
             onRemix={handleRemixJob}
@@ -2317,6 +2438,28 @@ export default function App() {
             }}
             onLoadLatest={handleLoadLatest}
             onStartCompose={() => setActiveTab('compose')}
+          />
+        )}
+
+        {activeTab === 'timeline' && (
+          <TimelineView
+            clips={timelineClips}
+            serverVideos={serverVideos}
+            serverVideosLoading={serverVideosLoading}
+            jobs={jobs}
+            onRefreshServerVideos={refreshServerVideos}
+            onAddServerVideo={handleAddServerVideoToTimeline}
+            onAddJobVideo={handleAddJobVideoToTimeline}
+            onUpdateClip={handleUpdateTimelineClip}
+            onReorderClips={handleReorderTimelineClips}
+            onDuplicateClip={handleDuplicateTimelineClip}
+            onRemoveClip={handleRemoveTimelineClip}
+            onClearTimeline={handleClearTimeline}
+            onGoToLibrary={() => {
+              refreshServerVideos();
+              setActiveTab('library');
+            }}
+            onGoToCompose={() => setActiveTab('compose')}
           />
         )}
 

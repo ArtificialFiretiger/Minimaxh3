@@ -13,6 +13,7 @@ import {
   ListOrdered,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -47,6 +48,9 @@ interface LibraryViewProps {
   onServerThumbnailSaved: (name: string, thumbnailUrl: string) => void;
   onWatchServerVideo: (video: ServerVideoRecord) => void;
   onRemixServerVideo: (video: ServerVideoRecord) => void;
+  onAddServerVideoToTimeline: (video: ServerVideoRecord) => void;
+  onAddJobToTimeline: (job: JobRecord) => void;
+  onOpenTimeline: () => void;
   onSnapshotStartFrame: (media: LocalMediaFile, info: string) => void;
   onWatch: (job: JobRecord) => void;
   onRemix: (job: JobRecord) => void;
@@ -95,6 +99,9 @@ export function LibraryView({
   onServerThumbnailSaved,
   onWatchServerVideo,
   onRemixServerVideo,
+  onAddServerVideoToTimeline,
+  onAddJobToTimeline,
+  onOpenTimeline,
   onSnapshotStartFrame,
   onWatch,
   onRemix,
@@ -356,13 +363,22 @@ export function LibraryView({
 
       {(actionNotice || serverVideosError) && (
         <div
-          className={`rounded-md border px-3.5 py-2.5 text-xs ${
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3.5 py-2.5 text-xs ${
             serverVideosError || (actionNotice && !actionNotice.ok)
               ? 'border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]'
               : 'border-[#22C55E]/30 bg-[#22C55E]/10 text-[#86EFAC]'
           }`}
         >
-          {serverVideosError || actionNotice?.text}
+          <span>{serverVideosError || actionNotice?.text}</span>
+          {!serverVideosError && actionNotice?.ok && actionNotice.text.includes('Timeline') && (
+            <button
+              type="button"
+              onClick={onOpenTimeline}
+              className="font-semibold underline underline-offset-2 hover:text-white whitespace-nowrap"
+            >
+              Open Timeline
+            </button>
+          )}
         </div>
       )}
 
@@ -562,6 +578,19 @@ export function LibraryView({
                         <Play className="h-3 w-3" aria-hidden="true" />
                         Monitor
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAddServerVideoToTimeline(vid);
+                          setActionNotice({ ok: true, text: `Added "${vid.name}" to Timeline.` });
+                          window.setTimeout(() => setActionNotice(null), 3500);
+                        }}
+                        className="flex h-8 items-center gap-1 rounded-sm border border-[#2C3342] bg-[#12151B] px-2.5 text-xs font-medium text-[#C4CBD8] hover:border-[#E59F3D]/70 hover:text-[#FDE6B8] whitespace-nowrap"
+                        title="Add video to Timeline"
+                      >
+                        <Plus className="h-3 w-3 text-[#E59F3D]" aria-hidden="true" />
+                        Timeline
+                      </button>
                     </div>
 
                     <div className="flex items-center gap-1">
@@ -724,6 +753,22 @@ export function LibraryView({
                           <>
                             <button
                               type="button"
+                              onClick={() => {
+                                onAddJobToTimeline(job);
+                                setActionNotice({
+                                  ok: true,
+                                  text: `Added "${job.params.scene?.slice(0, 40) || 'clip'}" to Timeline.`,
+                                });
+                                window.setTimeout(() => setActionNotice(null), 3500);
+                              }}
+                              className="flex h-8 items-center gap-1 rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2 text-xs font-medium text-[#C4CBD8] hover:border-[#E59F3D]/70 hover:text-[#FDE6B8]"
+                              title="Add to Timeline"
+                            >
+                              <Plus className="h-3 w-3 text-[#E59F3D]" aria-hidden="true" />
+                              Timeline
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleCopyUrl(`job:${job.id}`, bestHref)}
                               className="flex h-8 w-8 items-center justify-center rounded-sm border border-[#2C3342] bg-[#0B0D10] text-[#9BA3B4] hover:border-[#414B60] hover:text-[#F1F3F7]"
                               title="Copy video URL"
@@ -788,6 +833,19 @@ export function LibraryView({
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previewVideo;
+                    setPreviewVideo(null);
+                    onAddServerVideoToTimeline(target);
+                    onOpenTimeline();
+                  }}
+                  className="flex h-8 items-center gap-1.5 rounded-sm border border-[#2C3342] bg-[#0B0D10] px-3 text-xs font-medium text-[#F1F3F7] hover:border-[#E59F3D]/70"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                  Add to Timeline
+                </button>
                 <button
                   type="button"
                   onClick={() => {

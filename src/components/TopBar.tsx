@@ -10,6 +10,7 @@ interface TopBarProps {
   charactersCount: number;
   setsCount: number;
   libraryCount: number;
+  timelineCount: number;
   onOpenEndpointModal: () => void;
 }
 
@@ -19,6 +20,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'characters', label: 'Characters' },
   { id: 'sets', label: 'Sets' },
   { id: 'library', label: 'Library' },
+  { id: 'timeline', label: 'Timeline' },
   { id: 'schema', label: 'API Schema' },
 ];
 
@@ -31,6 +33,7 @@ export function TopBar({
   charactersCount,
   setsCount,
   libraryCount,
+  timelineCount,
   onOpenEndpointModal,
 }: TopBarProps) {
   const isConnected = connection.status === 'connected';
@@ -48,12 +51,13 @@ export function TopBar({
           H3 Studio
         </button>
 
-        {/* Zone 2: 5 clean single-line navigation links */}
+        {/* Zone 2: Clean single-line navigation links */}
         <nav className="flex items-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar" aria-label="Primary">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
             const showCount =
               (item.id === 'library' && libraryCount > 0) ||
+              (item.id === 'timeline' && timelineCount > 0) ||
               (item.id === 'characters' && charactersCount > 0) ||
               (item.id === 'sets' && setsCount > 0) ||
               (item.id === 'monitor' && queueCount > 0);
@@ -64,7 +68,9 @@ export function TopBar({
                   ? charactersCount
                   : item.id === 'sets'
                     ? setsCount
-                    : libraryCount;
+                    : item.id === 'timeline'
+                      ? timelineCount
+                      : libraryCount;
             return (
               <button
                 key={item.id}

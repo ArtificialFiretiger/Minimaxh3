@@ -47,6 +47,7 @@ export const STORAGE_KEYS = {
   prunaDebug: 'h3studio.prunaDebug',
   jobs: 'h3studio.jobs',
   draftParams: 'h3studio.draftParams',
+  timelineClips: 'h3studio.timelineClips',
 } as const;
 
 /** Exact Gradio fn_index values extracted from window.gradio_config dependencies */

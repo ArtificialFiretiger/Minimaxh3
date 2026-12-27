@@ -12,6 +12,7 @@ Web studio for composing, queuing, monitoring, and archiving **MiniMax H3** vide
   - **Gradio / Kaggle H3**: Connects directly to a Cloudflare-tunneled `run_h3.py` Gradio server with live `/aiq_progress` polling, LoRA metadata lookups, and stop/resume support.
   - **Pruna AI (`api.pruna.ai`)**: Server-proxied integration supporting `p-video-2-pro`, `p-video-2-pro-reference`, and `p-video-2` with automatic model switching whenever reference images or voices are attached.
 - **Queue, Monitor & Video Archive**: Sequential job queue, live playback, last/current frame snapshot to Start frame, and server-side `/videos` archive storing generated videos together with their generation parameters, referenced images, and referenced voice audio clips (`/videos/refs`). Clicking **Remix** on any Library video or Run History item restores the prompt, settings, images, and audio clips into Compose (backed by server `/videos/refs` and browser IndexedDB across reloads).
+- **Timeline**: Add videos from **Library** (`Server /videos` or playable **Run History** items) via **+ Timeline** or the Timeline media bin, reorder clips with drag-and-drop, trim in/out points, mute individual clips, seek along the sequence ruler, and play the full sequence back with loop and speed controls. Sequences persist in browser `localStorage`.
 
 ## Getting Started (Express / Node.js)
 
@@ -75,7 +76,7 @@ memory_limit = 256M
 ├── src/
 │   ├── App.tsx                # Workspace state, polling, queue, endpoint routing
 │   ├── types.ts               # Shared TypeScript interfaces
-│   ├── components/            # Composer, Monitor, Characters, Sets, Library, Schema, Endpoint modal
+│   ├── components/            # Composer, Monitor, Characters, Sets, Library, Timeline, Schema, Endpoint modal
 │   └── lib/
 │       ├── h3PromptBuilder.ts # Client-side H3 prompt & dialogue builder
 │       ├── prunaClient.ts     # Pruna AI upload, H3 prompt enforcement, payload mapping
