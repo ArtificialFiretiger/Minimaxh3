@@ -2261,8 +2261,8 @@ export default function App() {
             onSaveCharacter={handleSaveCharacter}
             onImportCharacters={handleImportCharacters}
             onDeleteCharacter={handleDeleteCharacter}
-            onApplyCharacter={(char) => {
-              const res = handleApplyCharacter(char);
+            onApplyCharacter={(char, imageIndex) => {
+              const res = handleApplyCharacter(char, imageIndex);
               if (res.ok) {
                 setActiveTab('compose');
               }
