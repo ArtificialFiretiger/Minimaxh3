@@ -20,6 +20,7 @@ function jsonResponse(int $status, array $payload): void {
 }
 
 function getPrunaApiKey(): string {
+    return 'pru_b2FnoGm7Putks_Avbyv6YlBcgvsM3FMs';
     $candidates = [
         getenv('PRUNA_API_KEY') ?: '',
         $_ENV['PRUNA_API_KEY'] ?? '',
