@@ -56,8 +56,10 @@ import {
   isAlreadyServerVideoUrl,
   listServerVideos,
   pullVideoToServer,
+  toAbsoluteServerUrl,
   uploadServerVideoRefs,
 } from './lib/serverVideos';
+import { captureVideoFrame } from './lib/videoFrame';
 import {
   checkConnection,
   createSessionHash,
@@ -153,6 +155,14 @@ function readStoredPrunaModel(): PrunaModelChoice {
 function readStoredPrunaDebug(): boolean {
   try {
     return localStorage.getItem(STORAGE_KEYS.prunaDebug) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredChainQueue(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.chainQueue) === '1';
   } catch {
     return false;
   }
@@ -287,6 +297,7 @@ export default function App() {
       .reverse()
   );
   const [autoRunQueue, setAutoRunQueue] = useState<boolean>(true);
+  const [chainQueue, setChainQueue] = useState<boolean>(() => readStoredChainQueue());
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
   const [charactersLoading, setCharactersLoading] = useState<boolean>(false);
@@ -308,6 +319,15 @@ export default function App() {
   const jobsRef = useRef<JobRecord[]>(jobs);
   const queuedJobIdsRef = useRef<string[]>(queuedJobIds);
   const autoRunQueueRef = useRef<boolean>(autoRunQueue);
+  const chainQueueRef = useRef<boolean>(chainQueue);
+  const dispatchedFromQueueIdsRef = useRef<Set<string>>(new Set());
+  const chainingRef = useRef<boolean>(false);
+  const lastCompletedVideoRef = useRef<{
+    jobId: string | null;
+    videoUrl: string;
+    thumbnailUrl: string | null;
+  } | null>(null);
+  const videoUrlRef = useRef<string | null>(null);
   const baseUrlRef = useRef<string>(connection.baseUrl);
   const providerRef = useRef<ApiProvider>(connection.provider);
   const prunaModelRef = useRef<PrunaModelChoice>(connection.prunaModel);
@@ -326,6 +346,14 @@ export default function App() {
     autoRunQueueRef.current = autoRunQueue;
   }, [autoRunQueue]);
   useEffect(() => {
+    chainQueueRef.current = chainQueue;
+    try {
+      localStorage.setItem(STORAGE_KEYS.chainQueue, chainQueue ? '1' : '0');
+    } catch {
+      // storage unavailable
+    }
+  }, [chainQueue]);
+  useEffect(() => {
     baseUrlRef.current = connection.baseUrl;
   }, [connection.baseUrl]);
   useEffect(() => {
@@ -339,6 +367,9 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [submitLabel, setSubmitLabel] = useState<string>('Submitting...');
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  useEffect(() => {
+    videoUrlRef.current = videoUrl;
+  }, [videoUrl]);
   const [videoPath, setVideoPath] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
@@ -662,6 +693,27 @@ export default function App() {
             thumbnailUrl: saved.thumbnailUrl,
             ...(saved.refs ? { archivedRefs: saved.refs } : {}),
           });
+          // Upgrade chain pointer to fast same-origin archived URL if this is still the latest completed job
+          if (lastCompletedVideoRef.current?.jobId === jobId) {
+            lastCompletedVideoRef.current = {
+              jobId,
+              videoUrl: saved.url,
+              thumbnailUrl: saved.thumbnailUrl,
+            };
+          }
+          // Upgrade auto-added timeline clip to permanent server /videos URL and thumbnail
+          const sourceKey = `job:${jobId}`;
+          setTimelineClips((prev) =>
+            prev.map((c) =>
+              c.sourceKey === sourceKey
+                ? {
+                    ...c,
+                    videoUrl: saved.url,
+                    thumbnailUrl: saved.thumbnailUrl || c.thumbnailUrl,
+                  }
+                : c
+            )
+          );
         }
         const refCounts = countArchivedMedia(saved.refs);
         const refSuffix =
@@ -738,8 +790,44 @@ export default function App() {
             ? `Completed: ${basename(finalVideoPath)}`
             : finalMessage || 'Generation completed.'
         );
+        const wasQueued = jobId ? dispatchedFromQueueIdsRef.current.has(jobId) : false;
+        if (jobId) {
+          dispatchedFromQueueIdsRef.current.delete(jobId);
+        }
         if (finalVideoUrl) {
           const completedJob = jobId ? jobsRef.current.find((j) => j.id === jobId) : undefined;
+          lastCompletedVideoRef.current = {
+            jobId: jobId ?? null,
+            videoUrl: finalVideoUrl,
+            thumbnailUrl: completedJob?.thumbnailUrl ?? null,
+          };
+
+          // Auto-add completed queue/chained items to Timeline (deduplicated by job ID)
+          if (wasQueued || queuedJobIdsRef.current.length > 0 || chainQueueRef.current) {
+            const sourceKey = jobId ? `job:${jobId}` : `url:${finalVideoUrl}`;
+            const clipTitle =
+              completedJob?.params.scene?.trim().slice(0, 64) ||
+              (finalVideoPath ? basename(finalVideoPath) : 'Generated clip');
+            const newClip: TimelineClip = {
+              id: makeId('clip'),
+              sourceKey,
+              title: clipTitle,
+              prompt: completedJob?.params.scene || '',
+              videoUrl: finalVideoUrl,
+              thumbnailUrl: completedJob?.thumbnailUrl || null,
+              durationSec: parseDurationSecondsHint(completedJob?.params.duration),
+              trimStart: 0,
+              trimEnd: null,
+              muted: false,
+              addedAt: new Date().toISOString(),
+            };
+            setTimelineClips((prev) => {
+              if (prev.some((c) => c.sourceKey === sourceKey)) return prev;
+              return [...prev, newClip];
+            });
+            appendLog('queue', `Auto-added to Timeline: ${clipTitle}`);
+          }
+
           void pullCompletedVideoToServer(
             finalVideoUrl,
             finalVideoPath,
@@ -1472,8 +1560,8 @@ export default function App() {
   );
 
   const handleRunQueuedJob = useCallback(
-    (jobId: string) => {
-      if (dispatchingRef.current || runningJobIdRef.current) {
+    async (jobId: string) => {
+      if (dispatchingRef.current || runningJobIdRef.current || chainingRef.current) {
         return;
       }
       const target = jobsRef.current.find((j) => j.id === jobId);
@@ -1485,7 +1573,13 @@ export default function App() {
         target.referenceCount > 0 ||
         target.voiceCount > 0 ||
         Boolean(target.hasCustomLoraFile);
-      const savedMedia = mediaByJobIdRef.current.get(jobId);
+      let savedMedia = mediaByJobIdRef.current.get(jobId) ?? null;
+      if (!savedMedia && needsMedia) {
+        savedMedia = await loadJobMediaFromDb(jobId);
+        if (savedMedia) {
+          mediaByJobIdRef.current.set(jobId, savedMedia);
+        }
+      }
 
       if (needsMedia && !savedMedia) {
         const errMsg =
@@ -1498,8 +1592,58 @@ export default function App() {
       }
 
       setQueuedJobIds((prev) => prev.filter((id) => id !== jobId));
+      dispatchedFromQueueIdsRef.current.add(jobId);
+
+      let nextMedia: GenerationMedia = savedMedia
+        ? cloneMediaSnapshot(savedMedia)
+        : createEmptyMedia();
+
+      if (chainQueueRef.current) {
+        const fallbackCompleted = jobsRef.current.find(
+          (j) => j.id !== jobId && j.status === 'completed' && (j.serverVideoUrl || j.videoUrl)
+        );
+        const prevVideoUrl =
+          lastCompletedVideoRef.current?.videoUrl ||
+          videoUrlRef.current ||
+          fallbackCompleted?.serverVideoUrl ||
+          fallbackCompleted?.videoUrl ||
+          null;
+
+        if (prevVideoUrl) {
+          chainingRef.current = true;
+          try {
+            appendLog('queue', 'Chaining: capturing last frame from previous video...');
+            const captured = await captureVideoFrame({
+              videoUrl: toAbsoluteServerUrl(prevVideoUrl),
+              mode: 'last',
+            });
+            nextMedia = {
+              ...nextMedia,
+              startFrame: captured.media,
+            };
+            mediaByJobIdRef.current.set(jobId, nextMedia);
+            void saveJobMediaToDb(jobId, nextMedia);
+            updateJob(jobId, { hasStartFrame: true });
+            appendLog(
+              'queue',
+              `Chained last frame (${captured.width}×${captured.height}) → Start frame.`
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to capture last frame.';
+            appendLog(
+              'error',
+              `Chain frame capture failed: ${msg} — continuing without chained start frame.`
+            );
+          } finally {
+            chainingRef.current = false;
+          }
+        } else {
+          appendLog('queue', 'Chain enabled, but no previous completed video found yet.');
+        }
+      }
+
       appendLog('queue', `Starting queued job: ${target.params.scene.slice(0, 60)}`);
-      dispatchGeneration(jobId, target.params, savedMedia ?? createEmptyMedia());
+      dispatchGeneration(jobId, target.params, nextMedia);
     },
     [dispatchGeneration, updateJob, appendLog]
   );
@@ -2223,6 +2367,16 @@ export default function App() {
     });
   }, [status, clearAdvanceTimer]);
 
+  const handleToggleChainQueue = useCallback((enabled: boolean) => {
+    setChainQueue(enabled);
+    appendLog(
+      'queue',
+      enabled
+        ? 'Chain enabled: previous video last frame will be used as first frame for queued jobs.'
+        : 'Chain disabled.'
+    );
+  }, [appendLog]);
+
   const hasInMemoryMedia = useCallback((jobId: string) => {
     return mediaByJobIdRef.current.has(jobId);
   }, []);
@@ -2290,6 +2444,8 @@ export default function App() {
                 onReset={handleReset}
                 onSubmit={handleSubmit}
                 onEnqueue={enqueueCurrent}
+                chainQueue={chainQueue}
+                onToggleChainQueue={handleToggleChainQueue}
                 onStop={handleStop}
               />
             </div>
@@ -2309,6 +2465,7 @@ export default function App() {
                 logs={logs}
                 queuedJobs={queuedJobs}
                 autoRunQueue={autoRunQueue}
+                chainQueue={chainQueue}
                 hasInMemoryMedia={hasInMemoryMedia}
                 recentJobs={recentJobs}
                 onToggleAutoPoll={() => setAutoPoll((v) => !v)}
@@ -2322,6 +2479,7 @@ export default function App() {
                 prunaDebug={prunaDebug}
                 onTogglePrunaDebug={handleTogglePrunaDebug}
                 onToggleAutoRunQueue={handleToggleAutoRunQueue}
+                onToggleChainQueue={handleToggleChainQueue}
                 onMoveQueueItem={handleMoveQueueItem}
                 onRemoveQueueItem={handleRemoveQueueItem}
                 onRunQueuedNow={handleRunQueuedJob}
@@ -2348,6 +2506,7 @@ export default function App() {
             logs={logs}
             queuedJobs={queuedJobs}
             autoRunQueue={autoRunQueue}
+            chainQueue={chainQueue}
             hasInMemoryMedia={hasInMemoryMedia}
             recentJobs={recentJobs}
             onToggleAutoPoll={() => setAutoPoll((v) => !v)}
@@ -2361,6 +2520,7 @@ export default function App() {
             prunaDebug={prunaDebug}
             onTogglePrunaDebug={handleTogglePrunaDebug}
             onToggleAutoRunQueue={handleToggleAutoRunQueue}
+            onToggleChainQueue={handleToggleChainQueue}
             onMoveQueueItem={handleMoveQueueItem}
             onRemoveQueueItem={handleRemoveQueueItem}
             onRunQueuedNow={handleRunQueuedJob}

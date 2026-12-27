@@ -48,6 +48,7 @@ export const STORAGE_KEYS = {
   jobs: 'h3studio.jobs',
   draftParams: 'h3studio.draftParams',
   timelineClips: 'h3studio.timelineClips',
+  chainQueue: 'h3studio.chainQueue',
 } as const;
 
 /** Exact Gradio fn_index values extracted from window.gradio_config dependencies */

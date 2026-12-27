@@ -87,6 +87,8 @@ interface ComposerPanelProps {
   onReset: () => void;
   onSubmit: () => void;
   onEnqueue: () => void;
+  chainQueue: boolean;
+  onToggleChainQueue: (enabled: boolean) => void;
   onStop: () => void;
 }
 
@@ -115,6 +117,8 @@ export function ComposerPanel({
   onReset,
   onSubmit,
   onEnqueue,
+  chainQueue,
+  onToggleChainQueue,
   onStop,
 }: ComposerPanelProps) {
   const keyframesSectionRef = useRef<HTMLElement | null>(null);
@@ -1786,6 +1790,22 @@ export function ComposerPanel({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <label
+            title="Chain queued videos: use the previous video's last frame as the first frame of the next queued video. Queued items auto-add to Timeline."
+            className={`flex h-10 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap select-none ${
+              chainQueue
+                ? 'border-[#E59F3D]/60 bg-[#E59F3D]/10 text-[#FDE6B8]'
+                : 'border-[#2C3342] bg-[#12151B] text-[#9BA3B4] hover:text-[#F1F3F7]'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={chainQueue}
+              onChange={(e) => onToggleChainQueue(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[#E59F3D] cursor-pointer"
+            />
+            <span>Chain</span>
+          </label>
           <button
             type="button"
             onClick={onReset}

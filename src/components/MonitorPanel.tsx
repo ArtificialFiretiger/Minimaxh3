@@ -40,6 +40,7 @@ interface MonitorPanelProps {
   logs: StatusLogEntry[];
   queuedJobs: JobRecord[];
   autoRunQueue: boolean;
+  chainQueue: boolean;
   hasInMemoryMedia: (jobId: string) => boolean;
   recentJobs: JobRecord[];
   onToggleAutoPoll: () => void;
@@ -53,6 +54,7 @@ interface MonitorPanelProps {
   prunaDebug: boolean;
   onTogglePrunaDebug: (enabled: boolean) => void;
   onToggleAutoRunQueue: () => void;
+  onToggleChainQueue: (enabled: boolean) => void;
   onMoveQueueItem: (jobId: string, direction: 'up' | 'down') => void;
   onRemoveQueueItem: (jobId: string) => void;
   onRunQueuedNow: (jobId: string) => void;
@@ -86,6 +88,7 @@ export function MonitorPanel({
   logs,
   queuedJobs,
   autoRunQueue,
+  chainQueue,
   hasInMemoryMedia,
   recentJobs,
   onToggleAutoPoll,
@@ -99,6 +102,7 @@ export function MonitorPanel({
   prunaDebug,
   onTogglePrunaDebug,
   onToggleAutoRunQueue,
+  onToggleChainQueue,
   onMoveQueueItem,
   onRemoveQueueItem,
   onRunQueuedNow,
@@ -682,7 +686,23 @@ export function MonitorPanel({
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  title="Use the previous video's last frame as the first frame of the next queued video. Completed queue items auto-add to Timeline."
+                  className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-sm border px-2 text-[11px] font-medium transition-colors whitespace-nowrap select-none ${
+                    chainQueue
+                      ? 'border-[#E59F3D]/50 bg-[#E59F3D]/10 text-[#FDE6B8]'
+                      : 'border-[#2C3342] bg-[#0B0D10] text-[#9BA3B4] hover:text-[#F1F3F7]'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={chainQueue}
+                    onChange={(e) => onToggleChainQueue(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#E59F3D] cursor-pointer"
+                  />
+                  <span>Chain last frame</span>
+                </label>
                 <button
                   type="button"
                   onClick={onToggleAutoRunQueue}
@@ -718,7 +738,7 @@ export function MonitorPanel({
 
             {queuedJobs.length === 0 ? (
               <p className="text-xs text-[#6E7789] py-1">
-                Queue multiple prompts from Compose. When a video completes, the next item starts automatically.
+                Queue multiple prompts from Compose. Completed queued videos auto-add to the Timeline. Enable <span className="text-[#C4CBD8]">Chain last frame</span> to pass each video&apos;s final frame as the next video&apos;s first frame.
               </p>
             ) : (
               <div className="divide-y divide-[#1D222D]">
@@ -758,6 +778,14 @@ export function MonitorPanel({
                               <span className="text-[#9BA3B4]">media ready</span>
                             </>
                           )}
+                          {chainQueue && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#E59F3D]">chained</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#9BA3B4]">auto-timeline</span>
                         </p>
                         {mediaLost && (
                           <p className="mt-1 text-[11px] text-[#FCA5A5]">
