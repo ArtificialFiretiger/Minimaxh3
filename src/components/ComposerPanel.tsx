@@ -178,6 +178,55 @@ export function ComposerPanel({
     () => getSubjectLabelMap(media.references, params.referenceLabels),
     [media.references, params.referenceLabels]
   );
+  const quickScriptPreview = useMemo(() => {
+    if (!quickDialogueText.trim()) return null;
+    return parseQuickDialogueScript(
+      quickDialogueText,
+      castSpeakers,
+      params.language || 'English',
+      LANGUAGES
+    );
+  }, [quickDialogueText, castSpeakers, params.language]);
+
+  // Merge loaded cast speakers with any distinct named/indexed speakers in exploded dialogueLines
+  const dialogueSpeakerOptions = useMemo(() => {
+    const map = new Map<number, { speakerIndex: number; optionLabel: string }>();
+    castSpeakers.forEach((sp) => {
+      const hasRealCast = refCount > 0;
+      map.set(sp.speakerIndex, {
+        speakerIndex: sp.speakerIndex,
+        optionLabel: hasRealCast
+          ? `${sp.subjectTag} — ${sp.label}${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`
+          : `Main character${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`,
+      });
+    });
+    params.dialogueLines.forEach((line) => {
+      const idx = Math.max(0, line.speakerIndex);
+      const existing = map.get(idx);
+      if (line.speakerName?.trim()) {
+        if (!existing) {
+          map.set(idx, {
+            speakerIndex: idx,
+            optionLabel: `${line.speakerName.trim()} (S${idx + 1})`,
+          });
+        } else if (refCount === 0 && existing.optionLabel.startsWith('Main character')) {
+          const audioSuffix = existing.optionLabel.includes('(<Audio')
+            ? ` ${existing.optionLabel.slice(existing.optionLabel.indexOf('(<Audio'))}`
+            : '';
+          map.set(idx, {
+            speakerIndex: idx,
+            optionLabel: `${line.speakerName.trim()} (S${idx + 1})${audioSuffix}`,
+          });
+        }
+      } else if (!existing) {
+        map.set(idx, {
+          speakerIndex: idx,
+          optionLabel: `Speaker ${idx + 1} (S${idx + 1})`,
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.speakerIndex - b.speakerIndex);
+  }, [castSpeakers, refCount, params.dialogueLines]);
   const durationStats = getDurationStats(params.duration);
   const filteredShotPresets = CAMERA_AND_ACTION_PROMPTS;
   const hasDialogueText = params.dialogueLines.some((d) => d.text.trim().length > 0);
@@ -734,6 +783,16 @@ export function ComposerPanel({
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   Add dialogue line
                 </button>
+                {params.dialogueLines.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => syncDialoguePatch([])}
+                    title="Clear all dialogue turns"
+                    className="flex h-7 items-center gap-1 rounded-md border border-[#2C3342] bg-[#12151B] px-2.5 text-[11px] font-medium text-[#9BA3B4] transition-colors hover:border-[#EF4444]/60 hover:text-[#FCA5A5] whitespace-nowrap"
+                  >
+                    Clear all ({params.dialogueLines.length})
+                  </button>
+                )}
               </div>
             </div>
 
@@ -746,22 +805,36 @@ export function ComposerPanel({
                 >
                   Quick Dialogue Explode{' '}
                   <span className="ml-1 font-mono text-[#E59F3D]">
-                    character/delivery/language/dialogtext
+                    character / delivery / language / dialogtext
                   </span>
                 </label>
-                <span className="text-[11px] text-[#6E7789]">One turn per line</span>
+                <div className="flex items-center gap-2">
+                  {quickScriptPreview && quickScriptPreview.turns.length > 0 && (
+                    <span className="font-mono text-[11px] text-[#86EFAC]">
+                      {quickScriptPreview.turns.length}{' '}
+                      {quickScriptPreview.turns.length === 1 ? 'line' : 'lines'} ready
+                      {quickScriptPreview.speakerNames.length > 0
+                        ? ` (${quickScriptPreview.speakerNames.join(', ')})`
+                        : ''}
+                    </span>
+                  )}
+                  <span className="text-[11px] text-[#6E7789]">Multi-line paste supported</span>
+                </div>
               </div>
 
               <textarea
                 id="quick-dialogue-script"
-                rows={3}
+                rows={Math.min(
+                  12,
+                  Math.max(4, quickDialogueText ? quickDialogueText.split(/\r?\n/).length : 4)
+                )}
                 value={quickDialogueText}
                 onChange={(e) => {
                   setQuickDialogueText(e.target.value);
                   if (quickDialogueFeedback) setQuickDialogueFeedback(null);
                 }}
                 placeholder={
-                  "Elena/calmly/English/I thought you weren't coming.\nSubject 2/whispering/English/Keep your voice down."
+                  "SOREN / crisp, practical, glacially polite / English / You have called it a music show.\n\nJAX / quiet authority, understated dry humour / English / The musicians are paying themselves."
                 }
                 className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 font-mono text-xs leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
               />
@@ -778,10 +851,22 @@ export function ComposerPanel({
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-[#6E7789]">
-                  Matches cast names or <span className="font-mono">Subject 1..N</span>, presets or
-                  custom delivery, and language.
+                  Paste blank-line separated or stacked entries; multi-word delivery notes stay
+                  intact.
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {quickDialogueText.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickDialogueText('');
+                        setQuickDialogueFeedback(null);
+                      }}
+                      className="flex h-8 items-center rounded-sm border border-[#2C3342] bg-[#12151B] px-2.5 text-xs font-medium text-[#9BA3B4] transition-colors hover:text-[#F1F3F7] whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
                   {params.dialogueLines.length > 0 && (
                     <button
                       type="button"
@@ -815,8 +900,11 @@ export function ComposerPanel({
             ) : (
               <div className="space-y-2.5">
                 {params.dialogueLines.map((line, idx) => {
-                  const maxSpeakerIdx = Math.max(0, castSpeakers.length - 1);
-                  const safeSpeakerIdx = Math.min(line.speakerIndex, maxSpeakerIdx);
+                  const safeSpeakerIdx = dialogueSpeakerOptions.some(
+                    (opt) => opt.speakerIndex === line.speakerIndex
+                  )
+                    ? line.speakerIndex
+                    : (dialogueSpeakerOptions[0]?.speakerIndex ?? 0);
                   return (
                     <div
                       key={line.id}
@@ -829,22 +917,26 @@ export function ComposerPanel({
                             className="block text-[11px] text-[#9BA3B4]"
                           >
                             Speaker {idx + 1}
+                            {line.speakerName ? ` · ${line.speakerName}` : ''}
                           </label>
                           <select
                             id={`dlg-speaker-${line.id}`}
                             value={safeSpeakerIdx}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const nextIdx = parseInt(e.target.value, 10) || 0;
+                              const matchingLineName = params.dialogueLines.find(
+                                (d) => d.speakerIndex === nextIdx && d.speakerName
+                              )?.speakerName;
                               handleUpdateDialogueLine(line.id, {
-                                speakerIndex: parseInt(e.target.value, 10) || 0,
-                              })
-                            }
+                                speakerIndex: nextIdx,
+                                speakerName: matchingLineName,
+                              });
+                            }}
                             className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none"
                           >
-                            {castSpeakers.map((sp) => (
-                              <option key={sp.speakerIndex} value={sp.speakerIndex}>
-                                {refCount > 0
-                                  ? `${sp.subjectTag} — ${sp.label}${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`
-                                  : `Main character${sp.audioNum !== null ? ` (<Audio ${sp.audioNum}>)` : ''}`}
+                            {dialogueSpeakerOptions.map((opt) => (
+                              <option key={opt.speakerIndex} value={opt.speakerIndex}>
+                                {opt.optionLabel}
                               </option>
                             ))}
                           </select>
@@ -980,15 +1072,15 @@ export function ComposerPanel({
                         </div>
                       </div>
 
-                      <input
-                        type="text"
+                      <textarea
+                        rows={line.text.length > 100 ? 3 : 2}
                         value={line.text}
                         onChange={(e) =>
                           handleUpdateDialogueLine(line.id, { text: e.target.value })
                         }
                         placeholder="Exact words spoken by this character..."
                         aria-label={`Dialogue line ${idx + 1} text`}
-                        className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                        className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 text-sm leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
                       />
                     </div>
                   );

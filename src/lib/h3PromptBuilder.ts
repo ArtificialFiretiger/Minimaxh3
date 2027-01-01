@@ -540,12 +540,14 @@ function buildDialogueClause(
 ): { clause: string; hasDialogue: boolean; spokenSpeakerNumbers: Set<number> } {
   const effectiveLines: Array<{
     speakerIndex: number;
+    speakerName?: string;
     text: string;
     language: string;
     delivery?: string;
   }> = dialogueLines
     .map((line) => ({
       speakerIndex: Math.max(0, line.speakerIndex),
+      speakerName: line.speakerName?.trim() || undefined,
       text: formatVerbatimDialogueText(line.text),
       language: line.language || 'English',
       delivery: line.delivery?.trim(),
@@ -573,14 +575,41 @@ function buildDialogueClause(
   }
 
   const spokenSpeakerNumbers = new Set<number>();
+  const distinctSpeakers = new Set<number>();
 
   const segments = effectiveLines.map((line, idx) => {
-    const clampedIndex = nRefs > 0 ? Math.min(line.speakerIndex, nRefs - 1) : 0;
-    const speakerNum = clampedIndex + 1;
-    spokenSpeakerNumbers.add(speakerNum);
+    let speakerNum: number;
+    let speakerDisplay: string;
+    let mappedAudioNum: number | undefined;
 
-    const speakerName = nRefs > 0 ? `<Subject ${speakerNum}>` : 'The main character';
-    const mappedAudioNum = subjectNumToAudioNum.get(speakerNum);
+    if (nRefs > 0) {
+      if (line.speakerIndex < nRefs) {
+        speakerNum = line.speakerIndex + 1;
+        spokenSpeakerNumbers.add(speakerNum);
+        speakerDisplay = `<Subject ${speakerNum}>`;
+        mappedAudioNum = subjectNumToAudioNum.get(speakerNum);
+      } else if (line.speakerName) {
+        speakerNum = line.speakerIndex + 1;
+        speakerDisplay = line.speakerName;
+        mappedAudioNum = undefined;
+      } else {
+        speakerNum = nRefs;
+        spokenSpeakerNumbers.add(speakerNum);
+        speakerDisplay = `<Subject ${speakerNum}>`;
+        mappedAudioNum = subjectNumToAudioNum.get(speakerNum);
+      }
+    } else {
+      speakerNum = line.speakerIndex + 1;
+      speakerDisplay = line.speakerName
+        ? line.speakerName
+        : speakerNum === 1
+          ? 'The main character'
+          : `Speaker ${speakerNum}`;
+      mappedAudioNum = speakerNum === 1 ? subjectNumToAudioNum.get(1) : undefined;
+    }
+
+    distinctSpeakers.add(speakerNum);
+
     const voiceClause =
       mappedAudioNum !== undefined
         ? ` using strictly the voice timbre and pitch from <Audio ${mappedAudioNum}>`
@@ -589,15 +618,15 @@ function buildDialogueClause(
     const deliveryClause = cleanDelivery ? `, ${cleanDelivery}` : '';
     const speakerTag = `S${speakerNum}`;
     const verb = idx === 0 ? 'clearly speaks' : 'then clearly responds';
-    return `${speakerName} (${speakerTag})${deliveryClause}${voiceClause}, with crisp synchronized lip movements, ${verb}: <d>[${line.language}] ${line.text}</d>`;
+    return `${speakerDisplay} (${speakerTag})${deliveryClause}${voiceClause}, with crisp synchronized lip movements, ${verb}: <d>[${line.language}] ${line.text}</d>`;
   });
 
   const strictVerbatimRule =
     'Only the exact scripted words inside the <d> tags are spoken with clear, intelligible pronunciation; every speaker keeps their lips closed and maintains complete vocal silence before, between, and after those exact words, with zero improvised dialogue, filler syllables, or mumbling.';
 
   const multiVoiceRule =
-    spokenSpeakerNumbers.size >= 2
-      ? ' Each speaker uses exclusively their own assigned voice reference with distinct pitch and timbre; never blend, swap, or carry one speaker’s voice onto another speaker.'
+    spokenSpeakerNumbers.size >= 2 || distinctSpeakers.size >= 2
+      ? ' Each speaker uses exclusively their own distinct voice pitch, cadence, and timbre; never blend, swap, or carry one speaker’s voice onto another speaker.'
       : '';
 
   return {
@@ -791,6 +820,7 @@ export interface ParsedDialogueScriptResult {
   turns: DialogueTurn[];
   errors: string[];
   warnings: string[];
+  speakerNames: string[];
 }
 
 const LANGUAGE_ALIASES: Record<string, string> = {
@@ -836,18 +866,24 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   indonesian: 'Indonesian',
 };
 
-function resolveSpeakerFromToken(
+const POSITIONAL_SPEAKER_RE =
+  /^(?:<)?(?:subject|sub|s|ref|reference|actor|speaker|character|char)?\s*#?(\d+)(?:>)?$/i;
+
+function matchRealCastSpeaker(
   rawCharacter: string,
   castSpeakers: CastSpeakerInfo[]
-): { speakerIndex: number; warning?: string } {
-  if (castSpeakers.length === 0) {
-    return { speakerIndex: 0 };
-  }
-  const clean = rawCharacter.trim();
-  if (!clean) {
-    return { speakerIndex: castSpeakers[0].speakerIndex };
+): number | null {
+  const hasRealCast = !(
+    castSpeakers.length === 1 &&
+    castSpeakers[0].label === 'Main character' &&
+    castSpeakers[0].subjectTag === 'Subject 1'
+  );
+  if (!hasRealCast || castSpeakers.length === 0) {
+    return null;
   }
 
+  const clean = rawCharacter.trim();
+  if (!clean) return null;
   const lower = clean.toLowerCase();
 
   // 1. Exact label or subjectTag match
@@ -858,22 +894,17 @@ function resolveSpeakerFromToken(
     return lower === labelLower || lower === tagLower || lower === bareTagLower;
   });
   if (exactMatch) {
-    return { speakerIndex: exactMatch.speakerIndex };
+    return exactMatch.speakerIndex;
   }
 
   // 2. Numeric / Subject N / Actor N / Ref N pattern (1-based)
-  const numMatch = clean.match(
-    /^(?:<)?(?:subject|sub|s|ref|reference|actor|speaker|character|char)?\s*#?(\d+)(?:>)?$/i
-  );
+  const numMatch = clean.match(POSITIONAL_SPEAKER_RE);
   if (numMatch) {
     const oneBased = parseInt(numMatch[1], 10);
     if (oneBased >= 1 && oneBased <= castSpeakers.length) {
-      return { speakerIndex: castSpeakers[oneBased - 1].speakerIndex };
+      return castSpeakers[oneBased - 1].speakerIndex;
     }
-    return {
-      speakerIndex: castSpeakers[0].speakerIndex,
-      warning: `character "${clean}" is outside loaded cast (1–${castSpeakers.length}); assigned to ${castSpeakers[0].label}`,
-    };
+    return null;
   }
 
   // 3. Partial / word-level match on label (e.g. "Vance" -> "Detective Vance")
@@ -882,16 +913,10 @@ function resolveSpeakerFromToken(
     return labelLower.includes(lower) || lower.includes(labelLower);
   });
   if (partialMatches.length > 0) {
-    return { speakerIndex: partialMatches[0].speakerIndex };
+    return partialMatches[0].speakerIndex;
   }
 
-  return {
-    speakerIndex: castSpeakers[0].speakerIndex,
-    warning:
-      castSpeakers.length > 1
-        ? `character "${clean}" did not match loaded cast; assigned to ${castSpeakers[0].label}`
-        : undefined,
-  };
+  return null;
 }
 
 function resolveDeliveryFromToken(rawDelivery: string): string {
@@ -962,9 +987,10 @@ function resolveLanguageFromToken(
 }
 
 /**
- * Parses lines formatted as:
- *   character/delivery/language/dialogtext
- * Preserves any "/" characters inside dialogtext.
+ * Parses multi-line dialogue blocks formatted as:
+ *   character / delivery / language / dialogtext
+ * Handles spaces around "/", blank lines between turns, wrapped continuation lines,
+ * multi-comma custom delivery notes, and distinct named speakers even before cast images are attached.
  */
 export function parseQuickDialogueScript(
   rawScript: string,
@@ -978,12 +1004,81 @@ export function parseQuickDialogueScript(
   const warnings: string[] = [];
   const baseStamp = Date.now();
 
+  const hasRealCast = !(
+    castSpeakers.length === 1 &&
+    castSpeakers[0].label === 'Main character' &&
+    castSpeakers[0].subjectTag === 'Subject 1'
+  );
+  const namedSpeakerSlots = new Map<string, number>();
+  const usedSlots = new Set<number>();
+  const speakerNames: string[] = [];
+
+  const allocateSpeakerSlot = (rawCharacter: string): { speakerIndex: number; speakerName?: string } => {
+    const clean = rawCharacter.trim();
+    const isPositionalTag = !clean || POSITIONAL_SPEAKER_RE.test(clean) || /^main character$/i.test(clean);
+    const displayName = isPositionalTag ? undefined : clean;
+    if (displayName && !speakerNames.includes(displayName)) {
+      speakerNames.push(displayName);
+    }
+
+    const matchedCastIdx = matchRealCastSpeaker(clean, castSpeakers);
+    if (matchedCastIdx !== null) {
+      usedSlots.add(matchedCastIdx);
+      if (clean) {
+        namedSpeakerSlots.set(clean.toLowerCase(), matchedCastIdx);
+      }
+      return { speakerIndex: matchedCastIdx, speakerName: displayName };
+    }
+
+    // Check explicit 1-based positional tag when no cast is loaded
+    const posMatch = clean.match(POSITIONAL_SPEAKER_RE);
+    if (posMatch) {
+      const idx = Math.max(0, parseInt(posMatch[1], 10) - 1);
+      usedSlots.add(idx);
+      return { speakerIndex: idx };
+    }
+
+    const key = clean.toLowerCase() || '__default__';
+    const existing = namedSpeakerSlots.get(key);
+    if (existing !== undefined) {
+      return { speakerIndex: existing, speakerName: displayName };
+    }
+
+    // Pick first free slot in loaded cast if any, otherwise next sequential integer
+    let nextIdx = 0;
+    if (hasRealCast) {
+      const freeCast = castSpeakers.find((sp) => !usedSlots.has(sp.speakerIndex));
+      if (freeCast) {
+        nextIdx = freeCast.speakerIndex;
+      } else {
+        while (usedSlots.has(nextIdx)) nextIdx += 1;
+      }
+    } else {
+      while (usedSlots.has(nextIdx)) nextIdx += 1;
+    }
+
+    usedSlots.add(nextIdx);
+    namedSpeakerSlots.set(key, nextIdx);
+    return { speakerIndex: nextIdx, speakerName: displayName };
+  };
+
   lines.forEach((line, idx) => {
     const trimmed = line.trim();
     if (!trimmed) return;
 
     const parts = trimmed.split('/');
-    if (parts.length < 4) {
+    const looksLikeNewTurnHeader =
+      parts.length >= 4 && parts[0].trim().length <= 48 && parts[2].trim().length <= 32;
+
+    if (!looksLikeNewTurnHeader) {
+      // Allow wrapped multi-line speech continuation when a turn is already active
+      const looksLikeWrappedProse =
+        turns.length > 0 && (parts.length === 1 || parts[0].trim().length > 48);
+      if (looksLikeWrappedProse) {
+        const lastTurn = turns[turns.length - 1];
+        lastTurn.text = `${lastTurn.text} ${trimmed}`.trim();
+        return;
+      }
       errors.push(
         `Line ${idx + 1}: expected "character/delivery/language/dialogtext" format (need 3 "/" separators).`
       );
@@ -1000,11 +1095,7 @@ export function parseQuickDialogueScript(
       return;
     }
 
-    const speakerRes = resolveSpeakerFromToken(rawCharacter, castSpeakers);
-    if (speakerRes.warning) {
-      warnings.push(`Line ${idx + 1}: ${speakerRes.warning}`);
-    }
-
+    const { speakerIndex, speakerName } = allocateSpeakerSlot(rawCharacter);
     const delivery = resolveDeliveryFromToken(rawDelivery);
     const langRes = resolveLanguageFromToken(rawLanguage, defaultLanguage, supportedLanguages);
     if (langRes.warning) {
@@ -1013,13 +1104,15 @@ export function parseQuickDialogueScript(
 
     turns.push({
       id: `dlg-${baseStamp}-${turns.length}-${Math.random().toString(36).slice(2, 6)}`,
-      speakerIndex: speakerRes.speakerIndex,
+      speakerIndex,
+      ...(speakerName ? { speakerName } : {}),
       text: dialogText,
       language: langRes.language,
       delivery,
     });
   });
 
-  return { turns, errors, warnings };
+  return { turns, errors, warnings, speakerNames };
 }
+
 

@@ -71,6 +71,7 @@ export interface ExamplePrompt {
 export interface DialogueTurn {
   id: string;
   speakerIndex: number;
+  speakerName?: string;
   text: string;
   language: string;
   delivery?: string;
