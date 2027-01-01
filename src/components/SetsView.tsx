@@ -25,6 +25,7 @@ interface SetsViewProps {
   onImportSets: (profiles: SetProfile[]) => Promise<void>;
   onDeleteSet: (id: string) => Promise<void>;
   onApplySet: (profile: SetProfile) => { ok: boolean; message: string };
+  onAddToOtherRef: (profile: SetProfile) => { ok: boolean; message: string };
   onGoToCompose: () => void;
 }
 
@@ -37,6 +38,7 @@ export function SetsView({
   onImportSets,
   onDeleteSet,
   onApplySet,
+  onAddToOtherRef,
   onGoToCompose,
 }: SetsViewProps) {
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -52,6 +54,7 @@ export function SetsView({
   const [formError, setFormError] = useState<string | null>(null);
   const [applyFeedback, setApplyFeedback] = useState<{
     id: string;
+    action: 'frame' | 'slot';
     ok: boolean;
     message: string;
   } | null>(null);
@@ -77,11 +80,11 @@ export function SetsView({
     e.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setFormError('Enter a set name.');
+      setFormError('Enter a reference name.');
       return;
     }
     if (!image) {
-      setFormError('Upload a set image.');
+      setFormError('Upload a reference image.');
       return;
     }
 
@@ -101,7 +104,7 @@ export function SetsView({
       await onSaveSet(profile);
       resetForm();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to save set.');
+      setFormError(err instanceof Error ? err.message : 'Unable to save reference.');
     } finally {
       setSaving(false);
     }
@@ -109,11 +112,21 @@ export function SetsView({
 
   const handleApply = (setItem: SetProfile) => {
     const res = onApplySet(setItem);
-    setApplyFeedback({ id: setItem.id, ok: res.ok, message: res.message });
+    setApplyFeedback({ id: setItem.id, action: 'frame', ok: res.ok, message: res.message });
     if (res.ok) {
       window.setTimeout(() => {
         setApplyFeedback((prev) => (prev?.id === setItem.id ? null : prev));
       }, 3000);
+    }
+  };
+
+  const handleAddToSlot = (setItem: SetProfile) => {
+    const res = onAddToOtherRef(setItem);
+    setApplyFeedback({ id: setItem.id, action: 'slot', ok: res.ok, message: res.message });
+    if (res.ok) {
+      window.setTimeout(() => {
+        setApplyFeedback((prev) => (prev?.id === setItem.id ? null : prev));
+      }, 3500);
     }
   };
 
@@ -136,13 +149,13 @@ export function SetsView({
         message:
           targets.length === 1
             ? `Exported ${targets[0].name} (${filename}).`
-            : `Exported ${targets.length} sets (${filename}).`,
+            : `Exported ${targets.length} references (${filename}).`,
       });
       window.setTimeout(() => setIoFeedback(null), 4000);
     } catch (err) {
       setIoFeedback({
         ok: false,
-        message: err instanceof Error ? err.message : 'Unable to export set bundle.',
+        message: err instanceof Error ? err.message : 'Unable to export reference bundle.',
       });
     } finally {
       setExportingId(null);
@@ -166,13 +179,13 @@ export function SetsView({
       await onImportSets(allImported);
       setIoFeedback({
         ok: true,
-        message: `Imported ${allImported.length} set${allImported.length === 1 ? '' : 's'}.`,
+        message: `Imported ${allImported.length} reference${allImported.length === 1 ? '' : 's'}.`,
       });
       window.setTimeout(() => setIoFeedback(null), 4000);
     } catch (err) {
       setIoFeedback({
         ok: false,
-        message: err instanceof Error ? err.message : 'Unable to import set file.',
+        message: err instanceof Error ? err.message : 'Unable to import reference file.',
       });
     } finally {
       setImporting(false);
@@ -206,11 +219,12 @@ export function SetsView({
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#222732] pb-5">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight text-[#F1F3F7]">
-            Sets Library
+            References Library
           </h1>
           <p className="mt-1 text-sm text-[#9BA3B4]">
-            Save reusable set and location images on your server, export/import bundles, and click
-            any set to populate the First Frame in Compose.
+            Save reusable reference images (sets, locations, costumes, props) on your server,
+            export/import bundles, load them as the First Frame, or add them directly to the next
+            available Other References slot in Compose.
           </p>
         </div>
 
@@ -303,7 +317,7 @@ export function SetsView({
             <div className="flex items-center gap-2">
               <ImagePlus className="h-4 w-4 text-[#E59F3D]" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-[#F1F3F7]">
-                {editingId ? 'Edit Set' : 'New Set'}
+                {editingId ? 'Edit Reference' : 'New Reference'}
               </h2>
             </div>
             {editingId && (
@@ -320,7 +334,7 @@ export function SetsView({
           <div className="space-y-4">
             <div className="space-y-1.5">
               <label htmlFor="set-name" className="block text-xs font-medium text-[#C4CBD8]">
-                Set name
+                Reference name
               </label>
               <input
                 id="set-name"
@@ -330,14 +344,14 @@ export function SetsView({
                   setName(e.target.value);
                   if (formError) setFormError(null);
                 }}
-                placeholder="e.g. Rainy Alley, Diner Booth, Rooftop at Dusk"
+                placeholder="e.g. Rainy Alley, Velvet Coat, Diner Booth"
                 className="h-10 w-full rounded-md border border-[#2C3342] bg-[#0B0D10] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
               />
             </div>
 
             <div className="space-y-1.5">
               <label htmlFor="set-desc" className="block text-xs font-medium text-[#9BA3B4]">
-                Notes / location description (optional)
+                Notes / description (optional)
               </label>
               <input
                 id="set-desc"
@@ -350,7 +364,7 @@ export function SetsView({
             </div>
 
             <MediaDropzone
-              label="Set image (first frame)"
+              label="Reference image (first frame)"
               accept="image/*"
               kind="image"
               value={image}
@@ -358,7 +372,7 @@ export function SetsView({
                 setImage(next);
                 if (formError) setFormError(null);
               }}
-              hint="Drop set image, click to upload, or use URL"
+              hint="Drop reference image, click to upload, or use URL"
             />
           </div>
 
@@ -384,16 +398,16 @@ export function SetsView({
               className="flex h-10 items-center gap-2 rounded-md bg-[#E59F3D] px-5 text-sm font-semibold text-[#0B0D10] transition-colors hover:bg-[#F0AF52] disabled:opacity-50 whitespace-nowrap"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>{saving ? 'Saving...' : editingId ? 'Update Set' : 'Save Set'}</span>
+              <span>{saving ? 'Saving...' : editingId ? 'Update Reference' : 'Save Reference'}</span>
             </button>
           </div>
         </form>
 
-        {/* Right: Saved Sets Grid */}
+        {/* Right: Saved References Grid */}
         <div className="lg:col-span-7 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#F1F3F7]">
-              Saved Sets{' '}
+              Saved References{' '}
               <span className="ml-1 font-mono text-xs tabular-nums text-[#6E7789]">
                 {sets.length}
               </span>
@@ -403,17 +417,17 @@ export function SetsView({
           {setsLoading && sets.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2.5 rounded-md border border-[#222732] bg-[#12151B] py-16 px-6 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-[#E59F3D]" aria-hidden="true" />
-              <p className="text-sm font-medium text-[#F1F3F7]">Loading sets from server...</p>
+              <p className="text-sm font-medium text-[#F1F3F7]">Loading references from server...</p>
             </div>
           ) : sets.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2.5 rounded-md border border-[#222732] bg-[#12151B] py-16 px-6 text-center">
               <Layers className="h-8 w-8 text-[#3D4658]" aria-hidden="true" />
               <p className="font-display text-base font-semibold text-[#F1F3F7]">
-                No sets saved yet
+                No references saved yet
               </p>
               <p className="max-w-sm text-xs leading-relaxed text-[#9BA3B4]">
-                Upload a location or set image on the left. Saved sets are stored on your server and
-                populate the First Frame in Compose when clicked.
+                Upload a set, location, costume, or prop image on the left. Saved references are
+                stored on your server and populate the First Frame in Compose when clicked.
               </p>
             </div>
           ) : (
@@ -475,26 +489,41 @@ export function SetsView({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 border-t border-[#222732] bg-[#0E1116] px-4 py-2.5">
-                      <button
-                        type="button"
-                        onClick={() => handleApply(setItem)}
-                        className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] whitespace-nowrap"
-                      >
-                        {feedback?.ok ? (
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        ) : (
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                        Use as First Frame
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#222732] bg-[#0E1116] px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleApply(setItem)}
+                          className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] whitespace-nowrap"
+                        >
+                          {feedback?.action === 'frame' && feedback.ok ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          Use as First Frame
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddToSlot(setItem)}
+                          title="Load into next available Other References slot (Ref 4–9)"
+                          className="flex h-8 items-center gap-1.5 rounded-sm border border-[#2C3342] bg-[#171B23] px-2.5 text-xs font-medium text-[#F1F3F7] transition-colors hover:border-[#E59F3D]/70 hover:text-[#E59F3D] whitespace-nowrap"
+                        >
+                          {feedback?.action === 'slot' && feedback.ok ? (
+                            <Check className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
+                          ) : (
+                            <Layers className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                          )}
+                          Add to slot
+                        </button>
+                      </div>
 
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
                           onClick={() => handleExport([setItem], setItem.id)}
                           disabled={exportingId !== null}
-                          title="Export set"
+                          title="Export reference"
                           aria-label={`Export ${setItem.name}`}
                           className="flex h-8 w-8 items-center justify-center rounded-sm text-[#9BA3B4] hover:text-[#F1F3F7] disabled:opacity-45"
                         >
@@ -507,7 +536,7 @@ export function SetsView({
                         <button
                           type="button"
                           onClick={() => handleEdit(setItem)}
-                          title="Edit set"
+                          title="Edit reference"
                           aria-label={`Edit ${setItem.name}`}
                           className="flex h-8 w-8 items-center justify-center rounded-sm text-[#9BA3B4] hover:text-[#F1F3F7]"
                         >
@@ -519,7 +548,7 @@ export function SetsView({
                             void handleDelete(setItem);
                           }}
                           disabled={deletingId === setItem.id}
-                          title="Delete set"
+                          title="Delete reference"
                           aria-label={`Delete ${setItem.name}`}
                           className="flex h-8 w-8 items-center justify-center rounded-sm text-[#6E7789] hover:text-[#EF4444] disabled:opacity-45"
                         >

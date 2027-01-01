@@ -481,12 +481,12 @@ export function CharactersView({
                   Description
                 </label>
                 <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
-                  {description.length}/{MAX_CHARACTER_DESCRIPTION_CHARS}
+                  {description.length.toLocaleString()}/{MAX_CHARACTER_DESCRIPTION_CHARS.toLocaleString()}
                 </span>
               </div>
               <textarea
                 id="char-desc"
-                rows={4}
+                rows={6}
                 maxLength={MAX_CHARACTER_DESCRIPTION_CHARS}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}

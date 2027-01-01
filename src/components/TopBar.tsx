@@ -18,7 +18,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'compose', label: 'Compose' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'characters', label: 'Characters' },
-  { id: 'sets', label: 'Sets' },
+  { id: 'sets', label: 'References' },
   { id: 'library', label: 'Library' },
   { id: 'timeline', label: 'Timeline' },
   { id: 'schema', label: 'API Schema' },

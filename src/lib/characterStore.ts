@@ -6,7 +6,7 @@ const DB_VERSION = 1;
 const STORE_NAME = 'characters';
 
 export const MAX_CHARACTER_IMAGES = 9;
-export const MAX_CHARACTER_DESCRIPTION_CHARS = 2000;
+export const MAX_CHARACTER_DESCRIPTION_CHARS = 10000;
 
 export function getCharacterImages(profile: {
   image: LocalMediaFile | null;

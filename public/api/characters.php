@@ -7,7 +7,7 @@ header('Cache-Control: no-store');
 const H3_CHAR_MAX_IMAGE_BYTES = 26214400; // 25 MB
 const H3_CHAR_MAX_AUDIO_BYTES = 36700160; // 35 MB
 const H3_CHAR_MAX_IMAGES = 9;
-const H3_CHAR_MAX_DESC_CHARS = 2000;
+const H3_CHAR_MAX_DESC_CHARS = 10000;
 
 function jsonResponse(int $status, array $payload): void {
     http_response_code($status);

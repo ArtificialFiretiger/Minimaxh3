@@ -35,7 +35,7 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open sets library database.'));
+    req.onerror = () => reject(req.error || new Error('Failed to open references library database.'));
   });
 }
 
@@ -86,7 +86,7 @@ export async function loadSetsFromDb(): Promise<SetProfile[]> {
           .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
         resolve(profiles);
       };
-      req.onerror = () => reject(req.error || new Error('Failed to load sets.'));
+      req.onerror = () => reject(req.error || new Error('Failed to load references.'));
     });
   } catch {
     return [];
@@ -109,7 +109,7 @@ export async function saveSetToDb(profile: SetProfile): Promise<void> {
     const store = tx.objectStore(STORE_NAME);
     store.put(row);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to save set.'));
+    tx.onerror = () => reject(tx.error || new Error('Failed to save reference.'));
   });
 }
 
@@ -120,7 +120,7 @@ export async function deleteSetFromDb(id: string): Promise<void> {
     const store = tx.objectStore(STORE_NAME);
     store.delete(id);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to delete set.'));
+    tx.onerror = () => reject(tx.error || new Error('Failed to delete reference.'));
   });
 }
 
@@ -157,10 +157,10 @@ function blobToDataUrl(blob: Blob): Promise<string> {
       if (typeof reader.result === 'string') {
         resolve(reader.result);
       } else {
-        reject(new Error('Failed to encode set image.'));
+        reject(new Error('Failed to encode reference image.'));
       }
     };
-    reader.onerror = () => reject(reader.error || new Error('Failed to read set image.'));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read reference image.'));
     reader.readAsDataURL(blob);
   });
 }
@@ -169,24 +169,24 @@ function decodeBase64ImageDataUrl(rawDataUrl: unknown, fallbackName: string): Lo
   if (!rawDataUrl || typeof rawDataUrl !== 'object') return null;
   const candidate = rawDataUrl as Partial<ExportedSetMedia>;
   if (typeof candidate.dataUrl !== 'string') {
-    throw new Error('Invalid image attachment in set file.');
+    throw new Error('Invalid image attachment in reference file.');
   }
 
   const match = candidate.dataUrl.match(/^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/);
   if (!match) {
-    throw new Error('Unsupported image encoding in set file.');
+    throw new Error('Unsupported image encoding in reference file.');
   }
 
   const mime = match[1].trim().toLowerCase();
   if (!mime.startsWith('image/')) {
-    throw new Error(`Unsupported image MIME type "${mime}" in set file.`);
+    throw new Error(`Unsupported image MIME type "${mime}" in reference file.`);
   }
 
   const cleanedB64 = match[2].replace(/\s+/g, '');
   const binaryStr = atob(cleanedB64);
   const byteLen = binaryStr.length;
   if (byteLen === 0) {
-    throw new Error('Empty image attachment in set file.');
+    throw new Error('Empty image attachment in reference file.');
   }
   if (byteLen > MAX_IMPORT_IMAGE_BYTES) {
     throw new Error('Image attachment exceeds 25 MB limit.');
@@ -227,7 +227,7 @@ export async function exportSetsToBundle(
   profiles: SetProfile[]
 ): Promise<{ blob: Blob; filename: string }> {
   if (profiles.length === 0) {
-    throw new Error('No sets to export.');
+    throw new Error('No references to export.');
   }
 
   const exportedEntries: ExportedSetEntry[] = [];
@@ -275,7 +275,7 @@ export async function parseAndImportSets(
   existingIds: Set<string>
 ): Promise<SetProfile[]> {
   if (file.size > MAX_IMPORT_JSON_BYTES) {
-    throw new Error('Set bundle exceeds the 150 MB file size limit.');
+    throw new Error('Reference bundle exceeds the 150 MB file size limit.');
   }
 
   let parsed: unknown;
@@ -298,11 +298,11 @@ export async function parseAndImportSets(
   } else if (parsed && typeof parsed === 'object' && 'name' in parsed) {
     rawEntries = [parsed];
   } else {
-    throw new Error('Unrecognized set file format. Expected an .h3set.json export.');
+    throw new Error('Unrecognized reference file format. Expected an .h3set.json export.');
   }
 
   if (rawEntries.length === 0) {
-    throw new Error('Set file contains no sets.');
+    throw new Error('Reference file contains no references.');
   }
 
   const imported: SetProfile[] = [];
@@ -311,12 +311,12 @@ export async function parseAndImportSets(
   for (let idx = 0; idx < rawEntries.length; idx++) {
     const entry = rawEntries[idx];
     if (!entry || typeof entry !== 'object') {
-      throw new Error(`Set entry #${idx + 1} is invalid.`);
+      throw new Error(`Reference entry #${idx + 1} is invalid.`);
     }
     const obj = entry as Partial<ExportedSetEntry>;
     const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 120) : '';
     if (!name) {
-      throw new Error(`Set entry #${idx + 1} is missing a name.`);
+      throw new Error(`Reference entry #${idx + 1} is missing a name.`);
     }
 
     const description =
@@ -327,7 +327,7 @@ export async function parseAndImportSets(
       : null;
 
     if (!image) {
-      throw new Error(`Set "${name}" has no image attachment.`);
+      throw new Error(`Reference "${name}" has no image attachment.`);
     }
 
     const now = new Date().toISOString();
@@ -428,7 +428,7 @@ export async function fetchServerSets(): Promise<SetProfile[]> {
     throw new Error(
       typeof json?.error === 'string'
         ? json.error
-        : `Unable to load sets from server (HTTP ${res.status}).`
+        : `Unable to load references from server (HTTP ${res.status}).`
     );
   }
   const rows = Array.isArray(json?.sets) ? (json.sets as ServerSetRecord[]) : [];
@@ -471,7 +471,7 @@ export async function saveSetToServer(profile: SetProfile): Promise<SetProfile> 
     throw new Error(
       typeof json?.error === 'string'
         ? json.error
-        : `Unable to save set to server (HTTP ${res.status}).`
+        : `Unable to save reference to server (HTTP ${res.status}).`
     );
   }
 
@@ -508,7 +508,7 @@ export async function deleteSetFromServer(id: string): Promise<void> {
     throw new Error(
       typeof json?.error === 'string'
         ? json.error
-        : `Unable to delete set from server (HTTP ${res.status}).`
+        : `Unable to delete reference from server (HTTP ${res.status}).`
     );
   }
 }
@@ -555,7 +555,7 @@ export async function loadAndSyncSets(): Promise<{
       sets: fallbackLocal,
       migratedCount: 0,
       source: 'local',
-      error: err instanceof Error ? err.message : 'Unable to reach server set storage.',
+      error: err instanceof Error ? err.message : 'Unable to reach server reference storage.',
     };
   }
 }

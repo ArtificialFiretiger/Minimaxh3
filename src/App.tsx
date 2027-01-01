@@ -618,7 +618,7 @@ export default function App() {
       if (result.migratedCount > 0) {
         appendLog(
           'system',
-          `Migrated ${result.migratedCount} local set${result.migratedCount === 1 ? '' : 's'} to server.`
+          `Migrated ${result.migratedCount} local reference${result.migratedCount === 1 ? '' : 's'} to server.`
         );
       }
     } finally {
@@ -2001,7 +2001,7 @@ export default function App() {
         ...prev,
         startFrame: cloneLocalMedia(setItem.image)!,
       }));
-      const msg = `Loaded set "${setItem.name}" into First Frame.`;
+      const msg = `Loaded reference "${setItem.name}" into First Frame.`;
       setStartFrameNotice(msg);
       setStartFrameToken((n) => n + 1);
       appendLog('system', msg);
@@ -2030,7 +2030,7 @@ export default function App() {
       );
       setMedia((prev) => ({ ...prev, references: nextRefs }));
       setParams((prev) => ({ ...prev, referenceLabels: nextLabels }));
-      const msg = `Added set "${setItem.name}" to Other References (Ref ${emptyOtherSlot + 1}).`;
+      const msg = `Added reference "${setItem.name}" to Other References (Ref ${emptyOtherSlot + 1}).`;
       appendLog('system', msg);
       return { ok: true, message: msg };
     },
@@ -2594,6 +2594,7 @@ export default function App() {
               }
               return res;
             }}
+            onAddToOtherRef={handleAddSetToOtherRef}
             onGoToCompose={() => setActiveTab('compose')}
           />
         )}

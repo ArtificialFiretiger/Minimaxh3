@@ -471,7 +471,7 @@ interface StoredCharacterAssetMeta {
 }
 
 const MAX_CHAR_IMAGES = 9;
-const MAX_CHAR_DESCRIPTION_CHARS = 2000;
+const MAX_CHAR_DESCRIPTION_CHARS = 10000;
 
 interface StoredCharacterMeta {
   id: string;

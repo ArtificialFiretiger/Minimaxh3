@@ -1162,7 +1162,7 @@ export function ComposerPanel({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Layers className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
-                    <span className="text-xs font-semibold text-[#F1F3F7]">Sets Library</span>
+                    <span className="text-xs font-semibold text-[#F1F3F7]">References Library</span>
                     <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
                       {sets.length}
                     </span>
@@ -1173,14 +1173,14 @@ export function ComposerPanel({
                     className="flex items-center gap-1 text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] whitespace-nowrap"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    {sets.length > 0 ? 'Manage sets' : 'Add set'}
+                    {sets.length > 0 ? 'Manage references' : 'Add reference'}
                   </button>
                 </div>
 
                 {sets.length === 0 ? (
                   <p className="text-xs text-[#6E7789]">
-                    Save reusable location and set images in the Sets tab to populate the first
-                    frame in one click.
+                    Save reusable reference images in the References tab to populate the first frame
+                    in one click.
                   </p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
@@ -1710,7 +1710,7 @@ export function ComposerPanel({
                     <div className="flex items-center gap-2">
                       <Layers className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
                       <span className="text-xs font-semibold text-[#F1F3F7]">
-                        Quick Add Saved Set as Reference
+                        Quick Add Saved Reference
                       </span>
                     </div>
                     <button
@@ -1718,7 +1718,7 @@ export function ComposerPanel({
                       onClick={onOpenSets}
                       className="text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] whitespace-nowrap"
                     >
-                      Manage sets
+                      Manage references
                     </button>
                   </div>
                   <div className="flex flex-wrap gap-2">
