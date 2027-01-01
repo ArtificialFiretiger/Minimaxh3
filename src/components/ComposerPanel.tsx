@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -53,14 +53,19 @@ import {
   type PromptPresetCategory,
   appendPromptSnippet,
   buildH3FinalPrompt,
+  compactReferenceLabelsAfterRefChange,
   getCastSpeakers,
   getDurationStats,
+  getReferenceLabelForSlot,
+  getSubjectLabelMap,
   resolveCastAndVoiceBindings,
+  updateReferenceLabelForSlot,
 } from '../lib/h3PromptBuilder';
 import { getCharacterImages } from '../lib/characterStore';
 import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { captureVideoFrame } from '../lib/videoFrame';
 import { MediaDropzone } from './MediaDropzone';
+import { ScenePromptInput } from './ScenePromptInput';
 
 interface ComposerPanelProps {
   params: GenerationParams;
@@ -146,6 +151,14 @@ export function ComposerPanel({
   const [shotCategory, setShotCategory] = useState<'all' | PromptPresetCategory>('all');
   const [addedShotLabel, setAddedShotLabel] = useState<string | null>(null);
   const [copiedFinalPrompt, setCopiedFinalPrompt] = useState(false);
+  const [pendingLabels, setPendingLabels] = useState<Record<number, string>>({});
+  const [sceneInsertReq, setSceneInsertReq] = useState<{ subjectNum: number; token: number } | null>(
+    null
+  );
+  const [addedSubjectNotice, setAddedSubjectNotice] = useState<{
+    slotIdx: number;
+    subjectNum: number;
+  } | null>(null);
 
   const guidance = getComputeGuidance(params);
   const voiceBindings = resolveCastAndVoiceBindings(media);
@@ -154,6 +167,10 @@ export function ComposerPanel({
   const otherRefsCount = media.references.slice(3, 9).filter(Boolean).length;
   const voiceCount = voiceBindings.nVoices;
   const castSpeakers = getCastSpeakers(media, params.referenceLabels);
+  const subjectLabelsMap = useMemo(
+    () => getSubjectLabelMap(media.references, params.referenceLabels),
+    [media.references, params.referenceLabels]
+  );
   const durationStats = getDurationStats(params.duration);
   const filteredShotPresets =
     shotCategory === 'all'
@@ -291,7 +308,53 @@ export function ComposerPanel({
   const handleReferenceChange = (index: number, next: LocalMediaFile | null) => {
     const copy = [...media.references];
     copy[index] = next;
+    const nextLabels = compactReferenceLabelsAfterRefChange(
+      media.references,
+      copy,
+      params.referenceLabels,
+      pendingLabels
+    );
+    if (pendingLabels[index] !== undefined) {
+      setPendingLabels((prev) => {
+        const updated = { ...prev };
+        delete updated[index];
+        return updated;
+      });
+    }
     onMediaChange({ references: copy });
+    if (nextLabels !== params.referenceLabels) {
+      onParamsChange({ referenceLabels: nextLabels });
+    }
+  };
+
+  const handleSlotLabelChange = (slotIdx: number, nextValue: string) => {
+    if (media.references[slotIdx]) {
+      const nextLabels = updateReferenceLabelForSlot(
+        media.references,
+        params.referenceLabels,
+        slotIdx,
+        nextValue
+      );
+      onParamsChange({ referenceLabels: nextLabels });
+    } else {
+      setPendingLabels((prev) => ({
+        ...prev,
+        [slotIdx]: nextValue.replace(/,/g, ' '),
+      }));
+    }
+  };
+
+  const handleAddSubjectToScene = (slotIdx: number, subjectNum: number) => {
+    setSceneInsertReq((prev) => ({
+      subjectNum,
+      token: (prev?.token ?? 0) + 1,
+    }));
+    setAddedSubjectNotice({ slotIdx, subjectNum });
+    window.setTimeout(() => {
+      setAddedSubjectNotice((prev) =>
+        prev?.slotIdx === slotIdx && prev?.subjectNum === subjectNum ? null : prev
+      );
+    }, 2400);
   };
 
   const handleVoiceChange = (index: number, next: LocalMediaFile | null) => {
@@ -416,7 +479,16 @@ export function ComposerPanel({
       }
     }
 
+    const nextLabels = compactReferenceLabelsAfterRefChange(
+      media.references,
+      updated,
+      params.referenceLabels,
+      pendingLabels
+    );
     onMediaChange({ references: updated });
+    if (nextLabels !== params.referenceLabels) {
+      onParamsChange({ referenceLabels: nextLabels });
+    }
     setBatchLoading(false);
 
     const skipped =
@@ -462,17 +534,54 @@ export function ComposerPanel({
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="scene-input" className="block text-xs font-medium text-[#C4CBD8]">
-              Scene and action
-            </label>
-            <textarea
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="scene-input" className="block text-xs font-medium text-[#C4CBD8]">
+                Scene and action
+              </label>
+              {castSpeakers.length > 0 && refCount > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[#6E7789]">Insert pill:</span>
+                  {castSpeakers.map((sp) => {
+                    const subjectNum = sp.speakerIndex + 1;
+                    const pillLabel = subjectLabelsMap.get(subjectNum);
+                    return (
+                      <button
+                        key={`scene-pill-insert-${subjectNum}`}
+                        type="button"
+                        onClick={() =>
+                          setSceneInsertReq((prev) => ({
+                            subjectNum,
+                            token: (prev?.token ?? 0) + 1,
+                          }))
+                        }
+                        title={`Insert <Subject ${subjectNum}> pill into Scene and action`}
+                        className="flex items-center gap-1 rounded-sm border border-[#E59F3D]/40 bg-[#12151B] px-2 py-0.5 text-[11px] text-[#FDE6B8] transition-colors hover:border-[#E59F3D] hover:bg-[#171B23] whitespace-nowrap"
+                      >
+                        <span className="font-mono text-[#E59F3D]">{sp.subjectTag}</span>
+                        {pillLabel && (
+                          <span className="max-w-[110px] truncate text-[#C4CBD8]">
+                            · {pillLabel}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <ScenePromptInput
               id="scene-input"
-              rows={4}
               value={params.scene}
-              onChange={(e) => onParamsChange({ scene: e.target.value })}
+              onChange={(next) => onParamsChange({ scene: next })}
+              subjectLabels={subjectLabelsMap}
+              insertRequest={sceneInsertReq}
               placeholder="Describe subject, action, camera movement, and lighting (or paste a full H3-structured prompt)."
-              className="w-full resize-y rounded-md border border-[#2C3342] bg-[#12151B] px-3 py-2.5 text-sm leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
             />
+            {/<Subject\s+\d+>/i.test(params.scene) && (
+              <p className="text-[11px] text-[#6E7789]">
+                Subject pills render as plain <span className="font-mono text-[#9BA3B4]">&lt;Subject N&gt;</span> tags in Final Prompt alongside their definitions.
+              </p>
+            )}
             {activeTriggers.length > 0 && (
               <p className="text-xs text-[#9BA3B4]">
                 Auto-added trigger words:{' '}
@@ -1351,6 +1460,12 @@ export function ComposerPanel({
                   const voiceFile = media.voices[idx];
                   const subjectNum = voiceBindings.rawRefIdxToSubjectNum.get(idx);
                   const binding = voiceBindings.voiceSlotToBinding.get(idx);
+                  const slotLabel = refFile
+                    ? getReferenceLabelForSlot(media.references, params.referenceLabels, idx)
+                    : pendingLabels[idx] || '';
+                  const justAdded =
+                    addedSubjectNotice?.slotIdx === idx &&
+                    addedSubjectNotice?.subjectNum === subjectNum;
                   return (
                     <div
                       key={`actor-slot-${idx}`}
@@ -1398,6 +1513,61 @@ export function ComposerPanel({
                           onChange={(next) => handleVoiceChange(idx, next)}
                           hint="Upload voice clip (2–15 s)"
                         />
+                      </div>
+
+                      <div className="flex flex-col gap-2 border-t border-[#1A1F29] pt-2.5 sm:flex-row sm:items-end">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <label
+                            htmlFor={`ref-slot-label-${idx}`}
+                            className="block text-[11px] font-medium text-[#9BA3B4]"
+                          >
+                            Label (optional)
+                          </label>
+                          <input
+                            id={`ref-slot-label-${idx}`}
+                            type="text"
+                            value={slotLabel}
+                            onChange={(e) => handleSlotLabelChange(idx, e.target.value)}
+                            placeholder={
+                              refFile
+                                ? 'e.g. Elena in red coat'
+                                : 'Label for this actor (upload image to bind)'
+                            }
+                            className="h-8 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!subjectNum}
+                          onClick={() => subjectNum && handleAddSubjectToScene(idx, subjectNum)}
+                          title={
+                            subjectNum
+                              ? `Insert <Subject ${subjectNum}> pill into Scene and Action`
+                              : 'Upload an image in this slot first'
+                          }
+                          className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40 ${
+                            justAdded
+                              ? 'border-[#86EFAC]/60 bg-[#86EFAC]/10 text-[#86EFAC]'
+                              : 'border-[#E59F3D]/50 bg-[#12151B] text-[#FDE6B8] hover:border-[#E59F3D] hover:bg-[#171B23]'
+                          }`}
+                        >
+                          {justAdded ? (
+                            <>
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Added &lt;Subject {subjectNum}&gt;</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                              <span>Add to Scene and Action</span>
+                              {subjectNum && (
+                                <span className="font-mono text-[10px] text-[#E59F3D]">
+                                  &lt;Subject {subjectNum}&gt;
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </button>
                       </div>
                     </div>
                   );
@@ -1572,23 +1742,78 @@ export function ComposerPanel({
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {media.references.slice(3, 9).map((refFile, localIdx) => {
                   const slotIdx = localIdx + 3;
                   const subjectNum = voiceBindings.rawRefIdxToSubjectNum.get(slotIdx);
-                  const label = subjectNum
+                  const dropLabel = subjectNum
                     ? `Ref ${slotIdx + 1} · <Subject ${subjectNum}>`
                     : `Ref ${slotIdx + 1} · Other ${localIdx + 1}`;
+                  const slotLabel = refFile
+                    ? getReferenceLabelForSlot(media.references, params.referenceLabels, slotIdx)
+                    : pendingLabels[slotIdx] || '';
+                  const justAdded =
+                    addedSubjectNotice?.slotIdx === slotIdx &&
+                    addedSubjectNotice?.subjectNum === subjectNum;
                   return (
-                    <MediaDropzone
+                    <div
                       key={`other-ref-${slotIdx}`}
-                      label={label}
-                      accept="image/*"
-                      kind="image"
-                      compact
-                      value={refFile}
-                      onChange={(next) => handleReferenceChange(slotIdx, next)}
-                    />
+                      className="rounded-md border border-[#222732] bg-[#0E1116] p-2.5 space-y-2"
+                    >
+                      <MediaDropzone
+                        label={dropLabel}
+                        accept="image/*"
+                        kind="image"
+                        compact
+                        value={refFile}
+                        onChange={(next) => handleReferenceChange(slotIdx, next)}
+                      />
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={`ref-slot-label-${slotIdx}`}
+                          className="block text-[11px] font-medium text-[#9BA3B4]"
+                        >
+                          Label (optional)
+                        </label>
+                        <input
+                          id={`ref-slot-label-${slotIdx}`}
+                          type="text"
+                          value={slotLabel}
+                          onChange={(e) => handleSlotLabelChange(slotIdx, e.target.value)}
+                          placeholder="e.g. velvet coat, prop..."
+                          className="h-8 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!subjectNum}
+                        onClick={() => subjectNum && handleAddSubjectToScene(slotIdx, subjectNum)}
+                        title={
+                          subjectNum
+                            ? `Insert <Subject ${subjectNum}> pill into Scene and Action`
+                            : 'Upload an image in this slot first'
+                        }
+                        className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-sm border px-2 text-[11px] font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40 ${
+                          justAdded
+                            ? 'border-[#86EFAC]/60 bg-[#86EFAC]/10 text-[#86EFAC]'
+                            : 'border-[#E59F3D]/50 bg-[#12151B] text-[#FDE6B8] hover:border-[#E59F3D] hover:bg-[#171B23]'
+                        }`}
+                      >
+                        {justAdded ? (
+                          <>
+                            <Check className="h-3 w-3" aria-hidden="true" />
+                            <span>Added &lt;Subject {subjectNum}&gt;</span>
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="h-3 w-3 text-[#E59F3D]" aria-hidden="true" />
+                            <span>Add to Scene and Action</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   );
                 })}
               </div>

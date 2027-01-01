@@ -28,7 +28,7 @@ import {
   PRUNA_ENDPOINT_URL,
   STORAGE_KEYS,
 } from './lib/gradioConfig';
-import { buildH3FinalPrompt } from './lib/h3PromptBuilder';
+import { buildH3FinalPrompt, compactReferenceLabelsAfterRefChange } from './lib/h3PromptBuilder';
 import {
   cloneLocalMedia,
   deleteCharacterFromServer,
@@ -2021,12 +2021,20 @@ export default function App() {
       }
       const nextRefs = [...media.references];
       nextRefs[emptyOtherSlot] = cloneLocalMedia(setItem.image)!;
+      const cleanSetLabel = setItem.name.replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+      const nextLabels = compactReferenceLabelsAfterRefChange(
+        media.references,
+        nextRefs,
+        params.referenceLabels,
+        { [emptyOtherSlot]: cleanSetLabel }
+      );
       setMedia((prev) => ({ ...prev, references: nextRefs }));
+      setParams((prev) => ({ ...prev, referenceLabels: nextLabels }));
       const msg = `Added set "${setItem.name}" to Other References (Ref ${emptyOtherSlot + 1}).`;
       appendLog('system', msg);
       return { ok: true, message: msg };
     },
-    [media.references, appendLog]
+    [media.references, params.referenceLabels, appendLog]
   );
 
   const handleSnapshotStartFrame = useCallback(

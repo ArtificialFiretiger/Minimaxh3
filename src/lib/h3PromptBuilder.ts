@@ -1,4 +1,4 @@
-import type { DialogueTurn, GenerationMedia, GenerationParams } from '../types';
+import type { DialogueTurn, GenerationMedia, GenerationParams, LocalMediaFile } from '../types';
 import { LORA_OPTIONS } from './gradioConfig';
 
 const DURATION_FRAMES: Record<string, number> = {
@@ -282,10 +282,7 @@ export function getCastSpeakers(
     );
 
   const { nVoices, subjectNumToAudioNum } = resolveCastAndVoiceBindings(media);
-  const parsedNames = referenceLabels
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const parsedNames = parseReferenceLabelsList(referenceLabels).map((s) => s.trim());
 
   if (activeRefs.length === 0) {
     const audioNum = nVoices > 0 ? 1 : null;
@@ -334,6 +331,120 @@ export function appendPromptSnippet(currentScene: string, snippet: string): stri
   if (!trimmed) return cleanSnippet;
   const endsWithPunct = /[.!?…\]]$/.test(trimmed);
   return endsWithPunct ? `${trimmed} ${cleanSnippet}` : `${trimmed}. ${cleanSnippet}`;
+}
+
+export function parseReferenceLabelsList(referenceLabels: string): string[] {
+  if (!referenceLabels) return [];
+  return referenceLabels.split(',').map((s) => s.replace(/^\s+/, ''));
+}
+
+export function getReferenceLabelForSlot(
+  references: Array<LocalMediaFile | null>,
+  referenceLabels: string,
+  slotIdx: number
+): string {
+  if (!references[slotIdx]) return '';
+  const parsed = parseReferenceLabelsList(referenceLabels);
+  let activeIdx = 0;
+  for (let i = 0; i < references.length; i++) {
+    if (references[i]) {
+      if (i === slotIdx) {
+        return parsed[activeIdx] || '';
+      }
+      activeIdx += 1;
+    }
+  }
+  return '';
+}
+
+export function getSubjectLabelMap(
+  references: Array<LocalMediaFile | null>,
+  referenceLabels: string
+): Map<number, string> {
+  const map = new Map<number, string>();
+  const parsed = parseReferenceLabelsList(referenceLabels);
+  let activeIdx = 0;
+  for (let i = 0; i < references.length; i++) {
+    if (references[i]) {
+      const subjectNum = activeIdx + 1;
+      const clean = (parsed[activeIdx] || '').trim();
+      if (clean) {
+        map.set(subjectNum, clean);
+      }
+      activeIdx += 1;
+    }
+  }
+  return map;
+}
+
+export function serializeSlotLabels(
+  references: Array<LocalMediaFile | null>,
+  labelsBySlot: Map<number, string>
+): string {
+  const compacted: string[] = [];
+  for (let slot = 0; slot < references.length; slot++) {
+    if (references[slot]) {
+      compacted.push((labelsBySlot.get(slot) || '').replace(/,/g, ' '));
+    }
+  }
+  while (compacted.length > 0 && !compacted[compacted.length - 1].trim()) {
+    compacted.pop();
+  }
+  return compacted.join(', ');
+}
+
+export function updateReferenceLabelForSlot(
+  references: Array<LocalMediaFile | null>,
+  referenceLabels: string,
+  slotIdx: number,
+  nextLabel: string
+): string {
+  const parsed = parseReferenceLabelsList(referenceLabels);
+  const labelsBySlot = new Map<number, string>();
+  let activeIdx = 0;
+  for (let slot = 0; slot < references.length; slot++) {
+    if (references[slot]) {
+      if (parsed[activeIdx]) {
+        labelsBySlot.set(slot, parsed[activeIdx]);
+      }
+      activeIdx += 1;
+    }
+  }
+  const sanitized = nextLabel.replace(/,/g, ' ');
+  if (sanitized) {
+    labelsBySlot.set(slotIdx, sanitized);
+  } else {
+    labelsBySlot.delete(slotIdx);
+  }
+  return serializeSlotLabels(references, labelsBySlot);
+}
+
+export function compactReferenceLabelsAfterRefChange(
+  prevRefs: Array<LocalMediaFile | null>,
+  nextRefs: Array<LocalMediaFile | null>,
+  referenceLabels: string,
+  pendingLabelsBySlot?: Record<number, string>
+): string {
+  const parsed = parseReferenceLabelsList(referenceLabels);
+  const labelsBySlot = new Map<number, string>();
+  let activeIdx = 0;
+  for (let slot = 0; slot < prevRefs.length; slot++) {
+    if (prevRefs[slot]) {
+      const existing = parsed[activeIdx] || '';
+      if (existing) {
+        labelsBySlot.set(slot, existing);
+      }
+      activeIdx += 1;
+    }
+  }
+  for (let slot = 0; slot < nextRefs.length; slot++) {
+    if (!nextRefs[slot]) {
+      labelsBySlot.delete(slot);
+    } else if (!prevRefs[slot] && pendingLabelsBySlot?.[slot]?.trim()) {
+      labelsBySlot.set(slot, pendingLabelsBySlot[slot].trim());
+    }
+  }
+  return serializeSlotLabels(nextRefs, labelsBySlot);
 }
 
 function getActiveTriggers(params: Pick<GenerationParams, 'lora1' | 'lora2' | 'autoTriggerWords'>, sceneLower: string): string[] {
@@ -578,10 +689,7 @@ export function buildH3FinalPrompt(
     return [...anchors, body].join('\n');
   }
 
-  const refNames = (params.referenceLabels || '')
-    .split(',')
-    .map((n) => n.trim())
-    .filter(Boolean);
+  const refNames = parseReferenceLabelsList(params.referenceLabels || '').map((n) => n.trim());
 
   const subjects: string[] = [];
   const audioDefs: string[] = [];
