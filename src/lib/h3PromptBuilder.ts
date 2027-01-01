@@ -786,3 +786,240 @@ export function buildH3FinalPrompt(
     `non_diegetic_music: ${music}`,
   ].join('\n');
 }
+
+export interface ParsedDialogueScriptResult {
+  turns: DialogueTurn[];
+  errors: string[];
+  warnings: string[];
+}
+
+const LANGUAGE_ALIASES: Record<string, string> = {
+  en: 'English',
+  eng: 'English',
+  english: 'English',
+  zh: 'Chinese',
+  cn: 'Chinese',
+  mandarin: 'Chinese',
+  chinese: 'Chinese',
+  es: 'Spanish',
+  esp: 'Spanish',
+  spanish: 'Spanish',
+  fr: 'French',
+  fre: 'French',
+  french: 'French',
+  de: 'German',
+  ger: 'German',
+  german: 'German',
+  ja: 'Japanese',
+  jp: 'Japanese',
+  jpn: 'Japanese',
+  japanese: 'Japanese',
+  ko: 'Korean',
+  kr: 'Korean',
+  kor: 'Korean',
+  korean: 'Korean',
+  hi: 'Hindi',
+  hindi: 'Hindi',
+  ur: 'Urdu',
+  urdu: 'Urdu',
+  ar: 'Arabic',
+  arabic: 'Arabic',
+  pt: 'Portuguese',
+  portuguese: 'Portuguese',
+  ru: 'Russian',
+  russian: 'Russian',
+  it: 'Italian',
+  italian: 'Italian',
+  tr: 'Turkish',
+  turkish: 'Turkish',
+  id: 'Indonesian',
+  indonesian: 'Indonesian',
+};
+
+function resolveSpeakerFromToken(
+  rawCharacter: string,
+  castSpeakers: CastSpeakerInfo[]
+): { speakerIndex: number; warning?: string } {
+  if (castSpeakers.length === 0) {
+    return { speakerIndex: 0 };
+  }
+  const clean = rawCharacter.trim();
+  if (!clean) {
+    return { speakerIndex: castSpeakers[0].speakerIndex };
+  }
+
+  const lower = clean.toLowerCase();
+
+  // 1. Exact label or subjectTag match
+  const exactMatch = castSpeakers.find((sp) => {
+    const labelLower = sp.label.trim().toLowerCase();
+    const tagLower = sp.subjectTag.trim().toLowerCase();
+    const bareTagLower = tagLower.replace(/[<>]/g, '');
+    return lower === labelLower || lower === tagLower || lower === bareTagLower;
+  });
+  if (exactMatch) {
+    return { speakerIndex: exactMatch.speakerIndex };
+  }
+
+  // 2. Numeric / Subject N / Actor N / Ref N pattern (1-based)
+  const numMatch = clean.match(
+    /^(?:<)?(?:subject|sub|s|ref|reference|actor|speaker|character|char)?\s*#?(\d+)(?:>)?$/i
+  );
+  if (numMatch) {
+    const oneBased = parseInt(numMatch[1], 10);
+    if (oneBased >= 1 && oneBased <= castSpeakers.length) {
+      return { speakerIndex: castSpeakers[oneBased - 1].speakerIndex };
+    }
+    return {
+      speakerIndex: castSpeakers[0].speakerIndex,
+      warning: `character "${clean}" is outside loaded cast (1–${castSpeakers.length}); assigned to ${castSpeakers[0].label}`,
+    };
+  }
+
+  // 3. Partial / word-level match on label (e.g. "Vance" -> "Detective Vance")
+  const partialMatches = castSpeakers.filter((sp) => {
+    const labelLower = sp.label.trim().toLowerCase();
+    return labelLower.includes(lower) || lower.includes(labelLower);
+  });
+  if (partialMatches.length > 0) {
+    return { speakerIndex: partialMatches[0].speakerIndex };
+  }
+
+  return {
+    speakerIndex: castSpeakers[0].speakerIndex,
+    warning:
+      castSpeakers.length > 1
+        ? `character "${clean}" did not match loaded cast; assigned to ${castSpeakers[0].label}`
+        : undefined,
+  };
+}
+
+function resolveDeliveryFromToken(rawDelivery: string): string {
+  const clean = rawDelivery.trim();
+  const lower = clean.toLowerCase();
+  if (
+    !clean ||
+    lower === 'default' ||
+    lower === 'natural' ||
+    lower === 'natural / default' ||
+    lower === 'none' ||
+    lower === '-'
+  ) {
+    return '';
+  }
+
+  const allPresets = [...DELIVERY_EXPRESSION_PRESETS, ...SPEAKING_ACTION_PRESETS];
+  const exact = allPresets.find(
+    (opt) => opt.label.toLowerCase() === lower || opt.value.toLowerCase() === lower
+  );
+  if (exact) return exact.value;
+
+  const prefixMatches = allPresets.filter(
+    (opt) => opt.label.toLowerCase().startsWith(lower) || opt.value.toLowerCase().startsWith(lower)
+  );
+  if (prefixMatches.length === 1) {
+    return prefixMatches[0].value;
+  }
+
+  // Preserve custom delivery text verbatim so the custom delivery field displays it
+  return clean;
+}
+
+function resolveLanguageFromToken(
+  rawLanguage: string,
+  defaultLanguage: string,
+  supportedLanguages: readonly string[]
+): { language: string; warning?: string } {
+  const clean = rawLanguage.trim();
+  const fallback =
+    supportedLanguages.find((l) => l.toLowerCase() === defaultLanguage.trim().toLowerCase()) ||
+    supportedLanguages[0] ||
+    'English';
+
+  const lower = clean.toLowerCase();
+  if (!clean || lower === '-' || lower === 'default') {
+    return { language: fallback };
+  }
+
+  const alias = LANGUAGE_ALIASES[lower];
+  if (alias) {
+    const matchedAlias = supportedLanguages.find(
+      (l) => l.toLowerCase() === alias.toLowerCase()
+    );
+    if (matchedAlias) return { language: matchedAlias };
+  }
+
+  const exact = supportedLanguages.find((l) => l.toLowerCase() === lower);
+  if (exact) return { language: exact };
+
+  const prefix = supportedLanguages.filter((l) => l.toLowerCase().startsWith(lower));
+  if (prefix.length === 1) return { language: prefix[0] };
+
+  return {
+    language: fallback,
+    warning: `unrecognized language "${clean}"; defaulted to ${fallback}`,
+  };
+}
+
+/**
+ * Parses lines formatted as:
+ *   character/delivery/language/dialogtext
+ * Preserves any "/" characters inside dialogtext.
+ */
+export function parseQuickDialogueScript(
+  rawScript: string,
+  castSpeakers: CastSpeakerInfo[],
+  defaultLanguage: string,
+  supportedLanguages: readonly string[]
+): ParsedDialogueScriptResult {
+  const lines = rawScript.split(/\r?\n/);
+  const turns: DialogueTurn[] = [];
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const baseStamp = Date.now();
+
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    const parts = trimmed.split('/');
+    if (parts.length < 4) {
+      errors.push(
+        `Line ${idx + 1}: expected "character/delivery/language/dialogtext" format (need 3 "/" separators).`
+      );
+      return;
+    }
+
+    const rawCharacter = parts[0];
+    const rawDelivery = parts[1];
+    const rawLanguage = parts[2];
+    const dialogText = parts.slice(3).join('/').trim();
+
+    if (!dialogText) {
+      errors.push(`Line ${idx + 1}: dialog text cannot be empty.`);
+      return;
+    }
+
+    const speakerRes = resolveSpeakerFromToken(rawCharacter, castSpeakers);
+    if (speakerRes.warning) {
+      warnings.push(`Line ${idx + 1}: ${speakerRes.warning}`);
+    }
+
+    const delivery = resolveDeliveryFromToken(rawDelivery);
+    const langRes = resolveLanguageFromToken(rawLanguage, defaultLanguage, supportedLanguages);
+    if (langRes.warning) {
+      warnings.push(`Line ${idx + 1}: ${langRes.warning}`);
+    }
+
+    turns.push({
+      id: `dlg-${baseStamp}-${turns.length}-${Math.random().toString(36).slice(2, 6)}`,
+      speakerIndex: speakerRes.speakerIndex,
+      text: dialogText,
+      language: langRes.language,
+      delivery,
+    });
+  });
+
+  return { turns, errors, warnings };
+}
+

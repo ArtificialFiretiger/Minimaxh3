@@ -59,6 +59,7 @@ import {
   getDurationStats,
   getReferenceLabelForSlot,
   getSubjectLabelMap,
+  parseQuickDialogueScript,
   resolveCastAndVoiceBindings,
   updateReferenceLabelForSlot,
 } from '../lib/h3PromptBuilder';
@@ -152,6 +153,11 @@ export function ComposerPanel({
   const [addedShotLabel, setAddedShotLabel] = useState<string | null>(null);
   const [copiedFinalPrompt, setCopiedFinalPrompt] = useState(false);
   const [customDeliveryIds, setCustomDeliveryIds] = useState<Set<string>>(() => new Set());
+  const [quickDialogueText, setQuickDialogueText] = useState('');
+  const [quickDialogueFeedback, setQuickDialogueFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [pendingLabels, setPendingLabels] = useState<Record<number, string>>({});
   const [sceneInsertReq, setSceneInsertReq] = useState<{ subjectNum: number; token: number } | null>(
     null
@@ -415,6 +421,50 @@ export function ComposerPanel({
 
   const handleRemoveDialogueLine = (id: string) => {
     syncDialoguePatch(params.dialogueLines.filter((line) => line.id !== id));
+  };
+
+  const handleExplodeDialogue = (mode: 'append' | 'replace') => {
+    const result = parseQuickDialogueScript(
+      quickDialogueText,
+      castSpeakers,
+      params.language || 'English',
+      LANGUAGES
+    );
+    if (result.errors.length > 0) {
+      const extraCount = result.errors.length - 1;
+      setQuickDialogueFeedback({
+        ok: false,
+        message:
+          result.errors[0] +
+          (extraCount > 0 ? ` (+${extraCount} more line error${extraCount === 1 ? '' : 's'})` : ''),
+      });
+      return;
+    }
+    if (result.turns.length === 0) {
+      setQuickDialogueFeedback({
+        ok: false,
+        message: 'Enter at least one line in character/delivery/language/dialogtext format.',
+      });
+      return;
+    }
+
+    const nextLines =
+      mode === 'replace' ? result.turns : [...params.dialogueLines, ...result.turns];
+    syncDialoguePatch(nextLines);
+    setQuickDialogueText('');
+
+    const warningNote =
+      result.warnings.length > 0 ? ` Note: ${result.warnings[0]}` : '';
+    setQuickDialogueFeedback({
+      ok: true,
+      message: `${mode === 'replace' ? 'Replaced dialogue with' : 'Exploded'} ${result.turns.length} line${result.turns.length === 1 ? '' : 's'}.${warningNote}`,
+    });
+    window.setTimeout(
+      () => {
+        setQuickDialogueFeedback((prev) => (prev?.ok ? null : prev));
+      },
+      result.warnings.length > 0 ? 6000 : 4000
+    );
   };
 
   const handleInsertCameraActionPreset = (label: string, snippet: string) => {
@@ -684,6 +734,75 @@ export function ComposerPanel({
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   Add dialogue line
                 </button>
+              </div>
+            </div>
+
+            {/* Quick character/delivery/language/dialogtext Explode Input */}
+            <div className="rounded-md border border-[#222732] bg-[#0E1116] p-3 space-y-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <label
+                  htmlFor="quick-dialogue-script"
+                  className="block text-[11px] font-medium text-[#C4CBD8]"
+                >
+                  Quick Dialogue Explode{' '}
+                  <span className="ml-1 font-mono text-[#E59F3D]">
+                    character/delivery/language/dialogtext
+                  </span>
+                </label>
+                <span className="text-[11px] text-[#6E7789]">One turn per line</span>
+              </div>
+
+              <textarea
+                id="quick-dialogue-script"
+                rows={3}
+                value={quickDialogueText}
+                onChange={(e) => {
+                  setQuickDialogueText(e.target.value);
+                  if (quickDialogueFeedback) setQuickDialogueFeedback(null);
+                }}
+                placeholder={
+                  "Elena/calmly/English/I thought you weren't coming.\nSubject 2/whispering/English/Keep your voice down."
+                }
+                className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 font-mono text-xs leading-relaxed text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+              />
+
+              {quickDialogueFeedback && (
+                <p
+                  className={`text-[11px] ${
+                    quickDialogueFeedback.ok ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                  }`}
+                >
+                  {quickDialogueFeedback.message}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-[#6E7789]">
+                  Matches cast names or <span className="font-mono">Subject 1..N</span>, presets or
+                  custom delivery, and language.
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {params.dialogueLines.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleExplodeDialogue('replace')}
+                      disabled={!quickDialogueText.trim()}
+                      title="Replace all existing dialogue turns with these exploded lines"
+                      className="flex h-8 items-center gap-1.5 rounded-sm border border-[#2C3342] bg-[#12151B] px-3 text-xs font-medium text-[#C4CBD8] transition-colors hover:border-[#414B60] hover:text-[#F1F3F7] disabled:opacity-45 whitespace-nowrap"
+                    >
+                      Replace existing
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleExplodeDialogue('append')}
+                    disabled={!quickDialogueText.trim()}
+                    className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] transition-colors hover:bg-[#F0AF52] disabled:opacity-45 whitespace-nowrap"
+                  >
+                    <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Explode to new dialog
+                  </button>
+                </div>
               </div>
             </div>
 
