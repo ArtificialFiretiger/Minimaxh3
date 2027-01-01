@@ -49,10 +49,10 @@ import {
 import { fetchLoraInfo } from '../lib/gradioClient';
 import {
   CAMERA_AND_ACTION_PROMPTS,
+  type CameraActionPromptPreset,
   DELIVERY_EXPRESSION_PRESETS,
   DELIVERY_PRESETS,
   SPEAKING_ACTION_PRESETS,
-  appendPromptSnippet,
   buildH3FinalPrompt,
   compactReferenceLabelsAfterRefChange,
   getCastSpeakers,
@@ -67,7 +67,12 @@ import { getCharacterImages } from '../lib/characterStore';
 import { fetchMediaFromUrl } from '../lib/mediaUrl';
 import { captureVideoFrame } from '../lib/videoFrame';
 import { MediaDropzone } from './MediaDropzone';
-import { ScenePromptInput } from './ScenePromptInput';
+import {
+  ScenePromptInput,
+  type SceneInsertRequest,
+  isCameraPresetInScene,
+  removeCameraPresetFromScene,
+} from './ScenePromptInput';
 
 interface ComposerPanelProps {
   params: GenerationParams;
@@ -159,9 +164,7 @@ export function ComposerPanel({
     message: string;
   } | null>(null);
   const [pendingLabels, setPendingLabels] = useState<Record<number, string>>({});
-  const [sceneInsertReq, setSceneInsertReq] = useState<{ subjectNum: number; token: number } | null>(
-    null
-  );
+  const [sceneInsertReq, setSceneInsertReq] = useState<SceneInsertRequest | null>(null);
   const [addedSubjectNotice, setAddedSubjectNotice] = useState<{
     slotIdx: number;
     subjectNum: number;
@@ -399,6 +402,7 @@ export function ComposerPanel({
 
   const handleAddSubjectToScene = (slotIdx: number, subjectNum: number) => {
     setSceneInsertReq((prev) => ({
+      kind: 'subject',
       subjectNum,
       token: (prev?.token ?? 0) + 1,
     }));
@@ -516,11 +520,23 @@ export function ComposerPanel({
     );
   };
 
-  const handleInsertCameraActionPreset = (label: string, snippet: string) => {
-    onParamsChange({ scene: appendPromptSnippet(params.scene, snippet) });
-    setAddedShotLabel(label);
+  const handleToggleCameraShotPill = (preset: CameraActionPromptPreset) => {
+    if (isCameraPresetInScene(params.scene, preset)) {
+      onParamsChange({ scene: removeCameraPresetFromScene(params.scene, preset) });
+      if (addedShotLabel === preset.label) {
+        setAddedShotLabel(null);
+      }
+      return;
+    }
+    setSceneInsertReq((prev) => ({
+      kind: 'camera',
+      label: preset.label,
+      snippet: preset.snippet,
+      token: (prev?.token ?? 0) + 1,
+    }));
+    setAddedShotLabel(preset.label);
     window.setTimeout(() => {
-      setAddedShotLabel((prev) => (prev === label ? null : prev));
+      setAddedShotLabel((prev) => (prev === preset.label ? null : prev));
     }, 1800);
   };
 
@@ -647,6 +663,7 @@ export function ComposerPanel({
                         type="button"
                         onClick={() =>
                           setSceneInsertReq((prev) => ({
+                            kind: 'subject',
                             subjectNum,
                             token: (prev?.token ?? 0) + 1,
                           }))
@@ -674,9 +691,10 @@ export function ComposerPanel({
               insertRequest={sceneInsertReq}
               placeholder="Describe subject, action, camera movement, and lighting (or paste a full H3-structured prompt)."
             />
-            {/<Subject\s+\d+>/i.test(params.scene) && (
+            {(/<Subject\s+\d+>/i.test(params.scene) ||
+              CAMERA_AND_ACTION_PROMPTS.some((p) => isCameraPresetInScene(params.scene, p))) && (
               <p className="text-[11px] text-[#6E7789]">
-                Subject pills render as plain <span className="font-mono text-[#9BA3B4]">&lt;Subject N&gt;</span> tags in Final Prompt alongside their definitions.
+                Inline pills render as clean tags &amp; camera directions in Final Prompt.
               </p>
             )}
             {activeTriggers.length > 0 && (
@@ -711,27 +729,53 @@ export function ComposerPanel({
 
             {shotsPickerOpen && (
               <div className="space-y-2">
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-5">
-                  {filteredShotPresets.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => handleInsertCameraActionPreset(preset.label, preset.snippet)}
-                      title={preset.snippet}
-                      className="group flex items-center justify-between gap-1.5 rounded-md border border-[#262C39] bg-[#12151B] px-2.5 py-1.5 text-left text-xs text-[#C4CBD8] transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] hover:text-[#F1F3F7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
-                    >
-                      <span className="truncate">{preset.label}</span>
-                      <Plus
-                        className="h-3 w-3 shrink-0 text-[#6E7789] group-hover:text-[#E59F3D]"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  ))}
+                <div className="flex flex-wrap gap-1.5">
+                  {filteredShotPresets.map((preset) => {
+                    const isActive = isCameraPresetInScene(params.scene, preset);
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => handleToggleCameraShotPill(preset)}
+                        title={
+                          isActive
+                            ? `Remove ${preset.label} pill from Scene & action`
+                            : `${preset.snippet} (click to insert pill into Scene & action)`
+                        }
+                        aria-pressed={isActive}
+                        className={`group inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8] whitespace-nowrap ${
+                          isActive
+                            ? 'border-[#38BDF8]/70 bg-[#38BDF8]/15 text-[#E0F2FE]'
+                            : 'border-[#262C39] bg-[#12151B] text-[#C4CBD8] hover:border-[#38BDF8]/60 hover:bg-[#171B23] hover:text-[#F1F3F7]'
+                        }`}
+                      >
+                        <Camera
+                          className={`h-3 w-3 shrink-0 ${
+                            isActive ? 'text-[#38BDF8]' : 'text-[#6E7789] group-hover:text-[#38BDF8]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span>{preset.label}</span>
+                        {isActive ? (
+                          <Check className="h-3 w-3 shrink-0 text-[#38BDF8]" aria-hidden="true" />
+                        ) : (
+                          <Plus
+                            className="h-3 w-3 shrink-0 text-[#6E7789] group-hover:text-[#38BDF8]"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-[#6E7789]">
-                  <span>Click any camera shot preset to append it to Scene &amp; action.</span>
+                  <span>
+                    Click any camera shot pill to insert or remove it in Scene &amp; action.
+                  </span>
                   {addedShotLabel && (
-                    <span className="font-medium text-[#86EFAC]">Added: {addedShotLabel}</span>
+                    <span className="font-medium text-[#7DD3FC]">
+                      Added pill: {addedShotLabel}
+                    </span>
                   )}
                 </div>
               </div>
