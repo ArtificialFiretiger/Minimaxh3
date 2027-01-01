@@ -15,7 +15,7 @@ const DURATION_FRAMES: Record<string, number> = {
 
 const STRUCTURED_PROMPT_RE = /(integrated_multimodal_description:|detailed_description:|subject_definitions:)/;
 
-export type PromptPresetCategory = 'camera' | 'action';
+export type PromptPresetCategory = 'camera';
 
 export interface CameraActionPromptPreset {
   id: string;
@@ -25,10 +25,9 @@ export interface CameraActionPromptPreset {
 }
 
 /**
- * 20 MiniMax H3 camera shot and physical action prompts ready to insert into the scene.
+ * 20 MiniMax H3 cinematic camera shot prompts ready to insert into the scene.
  */
 export const CAMERA_AND_ACTION_PROMPTS: CameraActionPromptPreset[] = [
-  // 10 Camera Shots (pure camera movement only)
   {
     id: 'cam-push-in',
     category: 'camera',
@@ -89,77 +88,110 @@ export const CAMERA_AND_ACTION_PROMPTS: CameraActionPromptPreset[] = [
     label: 'Static Shot',
     snippet: '[static] Locked tripod camera with zero camera movement.',
   },
-
-  // 10 Action Prompts
   {
-    id: 'act-turn-smile',
-    category: 'action',
-    label: 'Turn & Eye Contact',
-    snippet: 'Turns their head slowly toward the lens, makes clear eye contact, and offers a subtle confident smile.',
+    id: 'cam-low-angle',
+    category: 'camera',
+    label: 'Low-Angle Hero',
+    snippet: '[low angle, subtle tilt up] Heroic low-angle framing looking slightly upward to add stature and dramatic depth.',
   },
   {
-    id: 'act-walk-forward',
-    category: 'action',
-    label: 'Walk Toward Camera',
-    snippet: 'Walks steadily forward with natural stride rhythm, relaxed shoulders, and subtle coat movement.',
+    id: 'cam-dolly-track',
+    category: 'camera',
+    label: 'Dolly Track',
+    snippet: '[tracking shot] Smooth lateral dolly tracking alongside the subject at matching pace.',
   },
   {
-    id: 'act-hand-gesture',
-    category: 'action',
-    label: 'Expressive Hand Gesture',
-    snippet: 'Uses natural open-hand gestures and subtle head nods with relaxed posture.',
+    id: 'cam-handheld',
+    category: 'camera',
+    label: 'Handheld Cinema',
+    snippet: '[handheld, subtle micro-shake] Organic cinema verite handheld camera with natural breathing movement.',
   },
   {
-    id: 'act-lean-in',
-    category: 'action',
-    label: 'Lean In Attentively',
-    snippet: 'Leans slightly forward with focused posture, eyebrows lifting subtly as they address the listener.',
+    id: 'cam-steadicam',
+    category: 'camera',
+    label: 'Steadicam Follow',
+    snippet: '[steadicam follow] Fluid gliding follow shot moving seamlessly through the scene.',
   },
   {
-    id: 'act-inspect-object',
-    category: 'action',
-    label: 'Pick Up & Inspect',
-    snippet: 'Reaches out to pick up a nearby object, turning it in the light while examining the surface closely.',
+    id: 'cam-crane-reveal',
+    category: 'camera',
+    label: 'Crane Reveal',
+    snippet: '[crane up, wide reveal] Sweeping crane ascent rising above the foreground to reveal the wider environment.',
   },
   {
-    id: 'act-wind-hair',
-    category: 'action',
-    label: 'Breeze in Hair & Coat',
-    snippet: 'Holds a composed stance as a gentle breeze catches hair strands and jacket edges naturally.',
+    id: 'cam-whip-pan',
+    category: 'camera',
+    label: 'Whip Pan',
+    snippet: '[whip pan] Fast, energetic horizontal whip pan with crisp motion blur into the next framing.',
   },
   {
-    id: 'act-over-shoulder',
-    category: 'action',
-    label: 'Glance Over Shoulder',
-    snippet: 'Pauses mid-step, glances back over one shoulder with a curious expression, then turns forward again.',
+    id: 'cam-dutch-tilt',
+    category: 'camera',
+    label: 'Dutch Tilt',
+    snippet: '[dutch angle, slow push in] Canted horizon framing with a tense, measured forward creep.',
   },
   {
-    id: 'act-two-shot-react',
-    category: 'action',
-    label: 'Two-Shot Reaction',
-    snippet: 'Turns toward the companion beside them, listens attentively, and responds with a warm smile and subtle nod.',
+    id: 'cam-over-shoulder',
+    category: 'camera',
+    label: 'Over-the-Shoulder',
+    snippet: '[over-the-shoulder, shallow depth of field] Intimate framing looking past the foreground shoulder with soft background bokeh.',
   },
   {
-    id: 'act-brisk-sprint',
-    category: 'action',
-    label: 'Energetic Sprint',
-    snippet: 'Breaks into a brisk forward run as dust kicks up underfoot and clothing trails with momentum.',
+    id: 'cam-rack-focus',
+    category: 'camera',
+    label: 'Rack Focus',
+    snippet: '[static, rack focus] Locked framing shifting crisp optical focus smoothly from foreground to background.',
   },
   {
-    id: 'act-pause-breathe',
-    category: 'action',
-    label: 'Pause & Deep Breath',
-    snippet: 'Stops moving, takes a slow visible breath, blinks naturally, and settles into a calm, steady gaze.',
+    id: 'cam-birdseye',
+    category: 'camera',
+    label: 'Overhead Top-Down',
+    snippet: "[overhead bird's-eye view, slow rotate] High-angle top-down perspective drifting in a slow, measured rotation.",
   },
 ];
 
+export interface DeliveryOption {
+  label: string;
+  value: string;
+}
+
+export const DELIVERY_EXPRESSION_PRESETS: DeliveryOption[] = [
+  { label: 'Calmly', value: 'calmly' },
+  { label: 'Smiling warmly', value: 'smiling warmly' },
+  { label: 'Whispering', value: 'whispering' },
+  { label: 'Excitedly', value: 'excitedly' },
+  { label: 'Firmly', value: 'firmly' },
+  { label: 'Laughing softly', value: 'laughing softly' },
+];
+
+export const SPEAKING_ACTION_PRESETS: DeliveryOption[] = [
+  // 10 actions moved from Scene & Action and tailored for dialogue delivery
+  { label: 'Turn & eye contact', value: 'turning toward the lens with a subtle confident smile' },
+  { label: 'Walk toward camera', value: 'walking steadily forward with relaxed shoulders' },
+  { label: 'Expressive hand gesture', value: 'using natural open-hand gestures and subtle nods' },
+  { label: 'Lean in attentively', value: 'leaning slightly forward with focused posture' },
+  { label: 'Pick up & inspect object', value: 'turning a nearby object in their hands while speaking' },
+  { label: 'Composed in gentle breeze', value: 'standing composed as a gentle breeze catches hair and coat' },
+  { label: 'Glance over shoulder', value: 'glancing back over one shoulder with a curious expression' },
+  { label: 'Two-shot reaction', value: 'turning toward their companion with a warm smile and nod' },
+  { label: 'Energetic pace', value: 'speaking urgently while moving at a brisk pace' },
+  { label: 'Pause & deep breath', value: 'taking a slow calm breath with a steady gaze' },
+  // 10 additional actions specifically associated with speaking
+  { label: 'Steady lens eye contact', value: 'holding steady eye contact directly with the camera' },
+  { label: 'Raise eyebrows curiously', value: 'raising their eyebrows curiously mid-thought' },
+  { label: 'Nod slowly in agreement', value: 'nodding slowly in thoughtful agreement' },
+  { label: 'Tilt head thoughtfully', value: 'tilting their head slightly with a thoughtful expression' },
+  { label: 'Point for emphasis', value: 'gesturing subtly with one hand to emphasize a point' },
+  { label: 'Cross arms candidly', value: 'crossing their arms loosely while speaking candidly' },
+  { label: 'Casual shrug', value: 'giving a light, casual shrug with open palms' },
+  { label: 'Lean back with wry grin', value: 'leaning back slightly with a relaxed, wry grin' },
+  { label: 'Glance down then look up', value: 'glancing down briefly before looking back up earnestly' },
+  { label: 'Cup hand to confide', value: 'leaning in and cupping one hand slightly to confide quietly' },
+];
+
 export const DELIVERY_PRESETS = [
-  'calmly',
-  'smiling warmly',
-  'whispering',
-  'excitedly',
-  'firmly',
-  'laughing softly',
+  ...DELIVERY_EXPRESSION_PRESETS.map((d) => d.value),
+  ...SPEAKING_ACTION_PRESETS.map((d) => d.value),
 ] as const;
 
 export interface CastSpeakerInfo {
@@ -553,7 +585,8 @@ function buildDialogueClause(
       mappedAudioNum !== undefined
         ? ` using strictly the voice timbre and pitch from <Audio ${mappedAudioNum}>`
         : '';
-    const deliveryClause = line.delivery ? `, ${line.delivery}` : '';
+    const cleanDelivery = line.delivery ? line.delivery.replace(/\.+$/, '').trim() : '';
+    const deliveryClause = cleanDelivery ? `, ${cleanDelivery}` : '';
     const speakerTag = `S${speakerNum}`;
     const verb = idx === 0 ? 'clearly speaks' : 'then clearly responds';
     return `${speakerName} (${speakerTag})${deliveryClause}${voiceClause}, with crisp synchronized lip movements, ${verb}: <d>[${line.language}] ${line.text}</d>`;

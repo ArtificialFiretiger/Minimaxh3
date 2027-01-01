@@ -49,8 +49,9 @@ import {
 import { fetchLoraInfo } from '../lib/gradioClient';
 import {
   CAMERA_AND_ACTION_PROMPTS,
+  DELIVERY_EXPRESSION_PRESETS,
   DELIVERY_PRESETS,
-  type PromptPresetCategory,
+  SPEAKING_ACTION_PRESETS,
   appendPromptSnippet,
   buildH3FinalPrompt,
   compactReferenceLabelsAfterRefChange,
@@ -148,9 +149,9 @@ export function ComposerPanel({
     null
   );
   const [shotsPickerOpen, setShotsPickerOpen] = useState(true);
-  const [shotCategory, setShotCategory] = useState<'all' | PromptPresetCategory>('all');
   const [addedShotLabel, setAddedShotLabel] = useState<string | null>(null);
   const [copiedFinalPrompt, setCopiedFinalPrompt] = useState(false);
+  const [customDeliveryIds, setCustomDeliveryIds] = useState<Set<string>>(() => new Set());
   const [pendingLabels, setPendingLabels] = useState<Record<number, string>>({});
   const [sceneInsertReq, setSceneInsertReq] = useState<{ subjectNum: number; token: number } | null>(
     null
@@ -172,10 +173,7 @@ export function ComposerPanel({
     [media.references, params.referenceLabels]
   );
   const durationStats = getDurationStats(params.duration);
-  const filteredShotPresets =
-    shotCategory === 'all'
-      ? CAMERA_AND_ACTION_PROMPTS
-      : CAMERA_AND_ACTION_PROMPTS.filter((p) => p.category === shotCategory);
+  const filteredShotPresets = CAMERA_AND_ACTION_PROMPTS;
   const hasDialogueText = params.dialogueLines.some((d) => d.text.trim().length > 0);
   const canSubmit = Boolean(
     params.scene.trim() ||
@@ -590,7 +588,7 @@ export function ComposerPanel({
             )}
           </div>
 
-          {/* 20 Camera Shot & Action Prompts */}
+          {/* Camera Shots */}
           <div className="border-t border-[#1D222D] pt-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
@@ -605,36 +603,11 @@ export function ComposerPanel({
                   <ChevronRight className="h-3.5 w-3.5 text-[#6E7789]" aria-hidden="true" />
                 )}
                 <Film className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
-                <span>Camera Shots &amp; Action Prompts</span>
+                <span>Camera Shots</span>
                 <span className="font-mono text-[11px] tabular-nums text-[#6E7789]">
                   {CAMERA_AND_ACTION_PROMPTS.length}
                 </span>
               </button>
-
-              {shotsPickerOpen && (
-                <div className="flex items-center gap-1 rounded-md border border-[#222732] bg-[#0B0D10] p-0.5">
-                  {(
-                    [
-                      { key: 'all', label: 'All (20)' },
-                      { key: 'camera', label: 'Camera Shots (10)' },
-                      { key: 'action', label: 'Actions (10)' },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      onClick={() => setShotCategory(tab.key)}
-                      className={`rounded-sm px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        shotCategory === tab.key
-                          ? 'bg-[#1D222D] text-[#F1F3F7]'
-                          : 'text-[#6E7789] hover:text-[#C4CBD8]'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
 
             {shotsPickerOpen && (
@@ -657,7 +630,7 @@ export function ComposerPanel({
                   ))}
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-[#6E7789]">
-                  <span>Click any camera or action preset to append it to Scene &amp; action.</span>
+                  <span>Click any camera shot preset to append it to Scene &amp; action.</span>
                   {addedShotLabel && (
                     <span className="font-medium text-[#86EFAC]">Added: {addedShotLabel}</span>
                   )}
@@ -765,22 +738,71 @@ export function ComposerPanel({
                           >
                             Delivery / expression
                           </label>
-                          <input
-                            id={`dlg-delivery-${line.id}`}
-                            type="text"
-                            list={`delivery-presets-${line.id}`}
-                            value={line.delivery || ''}
-                            onChange={(e) =>
-                              handleUpdateDialogueLine(line.id, { delivery: e.target.value })
-                            }
-                            placeholder="calmly, smiling warmly..."
-                            className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
-                          />
-                          <datalist id={`delivery-presets-${line.id}`}>
-                            {DELIVERY_PRESETS.map((preset) => (
-                              <option key={preset} value={preset} />
-                            ))}
-                          </datalist>
+                          {(() => {
+                            const currentVal = line.delivery || '';
+                            const isKnownPreset =
+                              currentVal === '' ||
+                              (DELIVERY_PRESETS as readonly string[]).includes(currentVal);
+                            const isCustomMode =
+                              customDeliveryIds.has(line.id) || (currentVal !== '' && !isKnownPreset);
+                            const selectVal = isCustomMode ? '__custom__' : currentVal;
+                            return (
+                              <div className="space-y-1.5">
+                                <select
+                                  id={`dlg-delivery-${line.id}`}
+                                  value={selectVal}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    if (nextVal === '__custom__') {
+                                      setCustomDeliveryIds((prev) => {
+                                        const next = new Set(prev);
+                                        next.add(line.id);
+                                        return next;
+                                      });
+                                    } else {
+                                      setCustomDeliveryIds((prev) => {
+                                        if (!prev.has(line.id)) return prev;
+                                        const next = new Set(prev);
+                                        next.delete(line.id);
+                                        return next;
+                                      });
+                                      handleUpdateDialogueLine(line.id, { delivery: nextVal });
+                                    }
+                                  }}
+                                  className="h-9 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2 text-xs text-[#F1F3F7] focus:border-[#E59F3D] focus:outline-none"
+                                >
+                                  <option value="">Natural / default</option>
+                                  <optgroup label="Delivery &amp; Expression">
+                                    {DELIVERY_EXPRESSION_PRESETS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="Actions While Speaking (20)">
+                                    {SPEAKING_ACTION_PRESETS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <option value="__custom__">Custom delivery / action...</option>
+                                </select>
+                                {isCustomMode && (
+                                  <input
+                                    type="text"
+                                    value={currentVal}
+                                    onChange={(e) =>
+                                      handleUpdateDialogueLine(line.id, { delivery: e.target.value })
+                                    }
+                                    placeholder="Describe delivery or speaking action..."
+                                    aria-label={`Custom delivery for line ${idx + 1}`}
+                                    className="h-8 w-full rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
 
                         <div className="sm:col-span-2 space-y-1">
