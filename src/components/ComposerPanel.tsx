@@ -83,6 +83,7 @@ interface ComposerPanelProps {
   onApplyCharacter: (character: CharacterProfile, imageIndex?: number) => { ok: boolean; message: string };
   onOpenCharacters: () => void;
   onApplySet: (setItem: SetProfile) => { ok: boolean; message: string };
+  onAddSetToOtherRef: (setItem: SetProfile) => { ok: boolean; message: string };
   onOpenSets: () => void;
   onReset: () => void;
   onSubmit: () => void;
@@ -113,6 +114,7 @@ export function ComposerPanel({
   onApplyCharacter,
   onOpenCharacters,
   onApplySet,
+  onAddSetToOtherRef,
   onOpenSets,
   onReset,
   onSubmit,
@@ -124,6 +126,7 @@ export function ComposerPanel({
   const keyframesSectionRef = useRef<HTMLElement | null>(null);
   const [framesOpen, setFramesOpen] = useState(true);
   const [refsOpen, setRefsOpen] = useState(false);
+  const [otherRefsOpen, setOtherRefsOpen] = useState(false);
   const [lorasOpen, setLorasOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [lora1RemoteInfo, setLora1RemoteInfo] = useState<string>('');
@@ -133,6 +136,7 @@ export function ComposerPanel({
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
   const [charFeedback, setCharFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [otherSetFeedback, setOtherSetFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [pickerCharId, setPickerCharId] = useState<string | null>(null);
   const [grabbingLastFrame, setGrabbingLastFrame] = useState(false);
   const [keyframeFeedback, setKeyframeFeedback] = useState<{ ok: boolean; message: string } | null>(
@@ -146,6 +150,8 @@ export function ComposerPanel({
   const guidance = getComputeGuidance(params);
   const voiceBindings = resolveCastAndVoiceBindings(media);
   const refCount = voiceBindings.nRefs;
+  const actorRefsCount = media.references.slice(0, 3).filter(Boolean).length;
+  const otherRefsCount = media.references.slice(3, 9).filter(Boolean).length;
   const voiceCount = voiceBindings.nVoices;
   const castSpeakers = getCastSpeakers(media, params.referenceLabels);
   const durationStats = getDurationStats(params.duration);
@@ -385,12 +391,10 @@ export function ComposerPanel({
       .filter(Boolean);
     if (!urls.length || batchLoading) return;
 
-    const emptyIndices = media.references
-      .map((item, idx) => (item === null ? idx : -1))
-      .filter((idx) => idx !== -1);
+    const emptyIndices = [3, 4, 5, 6, 7, 8].filter((idx) => media.references[idx] === null);
 
     if (!emptyIndices.length) {
-      setBatchFeedback('All 9 reference slots are already filled.');
+      setBatchFeedback('All 6 Other Reference slots (Ref 4–9) are already filled.');
       return;
     }
 
@@ -415,7 +419,10 @@ export function ComposerPanel({
     onMediaChange({ references: updated });
     setBatchLoading(false);
 
-    const skipped = urls.length > emptyIndices.length ? ` (${urls.length - emptyIndices.length} skipped — max 9 slots)` : '';
+    const skipped =
+      urls.length > emptyIndices.length
+        ? ` (${urls.length - emptyIndices.length} skipped — max 6 Other slots)`
+        : '';
     if (errors.length === 0) {
       setBatchFeedback(`Loaded ${loaded} reference image${loaded === 1 ? '' : 's'}${skipped}.`);
       setBatchUrlsText('');
@@ -1147,7 +1154,7 @@ export function ComposerPanel({
           )}
         </section>
 
-        {/* Section 4: Identity References & Voice Cloning */}
+        {/* Section 4: Actor References (Image + Audio) */}
         <section className="py-4">
           <button
             type="button"
@@ -1155,23 +1162,31 @@ export function ComposerPanel({
             className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
             aria-expanded={refsOpen}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {refsOpen ? (
                 <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
               ) : (
                 <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
               )}
-              <span className="text-sm font-semibold text-[#F1F3F7]">References &amp; Voice Cloning</span>
+              <span className="text-sm font-semibold text-[#F1F3F7]">Actor References</span>
+              <span className="rounded-sm border border-[#2C3342] bg-[#12151B] px-1.5 py-0.5 font-mono text-[10px] text-[#E59F3D]">
+                Image + audio
+              </span>
               <span className="text-xs font-mono tabular-nums text-[#6E7789]">
-                {refCount > 0 || voiceCount > 0
-                  ? `${refCount}/9 images · ${voiceCount}/3 voices`
-                  : 'Up to 9 images · 3 voices'}
+                {actorRefsCount > 0 || voiceCount > 0
+                  ? `${actorRefsCount}/3 images · ${voiceCount}/3 voices`
+                  : 'Up to 3 actors'}
               </span>
             </div>
           </button>
 
           {refsOpen && (
-            <div className="mt-4 space-y-5 pb-2">
+            <div className="mt-4 space-y-4 pb-2">
+              <p className="text-xs text-[#6E7789]">
+                Pair each actor&apos;s appearance image with a 2–15 s voice sample. Voice N clones the
+                voice of Actor N.
+              </p>
+
               {/* Character Library Quick Cast Bar */}
               <div className="space-y-2.5 rounded-md border border-[#222732] bg-[#0E1116] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1197,7 +1212,7 @@ export function ComposerPanel({
                 {characters.length === 0 ? (
                   <p className="text-xs text-[#6E7789]">
                     Save reusable characters (reference image + voice WAV) in the Characters tab to
-                    populate slots in one click.
+                    populate actor slots in one click.
                   </p>
                 ) : (
                   <>
@@ -1329,136 +1344,279 @@ export function ComposerPanel({
                 )}
               </div>
 
+              {/* 3 Paired Actor Slots (Ref 1-3 + Voice 1-3) */}
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs text-[#6E7789]">
-                    References keep identity and appearance in a new scene. Voice N clones the voice of Reference N.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBatchUrlsOpen((v) => !v);
-                      setBatchFeedback(null);
-                    }}
-                    className={`flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      batchUrlsOpen ? 'text-[#E59F3D]' : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
-                    }`}
-                  >
-                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Paste multiple URLs
-                  </button>
-                </div>
+                {[0, 1, 2].map((idx) => {
+                  const refFile = media.references[idx];
+                  const voiceFile = media.voices[idx];
+                  const subjectNum = voiceBindings.rawRefIdxToSubjectNum.get(idx);
+                  const binding = voiceBindings.voiceSlotToBinding.get(idx);
+                  return (
+                    <div
+                      key={`actor-slot-${idx}`}
+                      className="rounded-md border border-[#222732] bg-[#0E1116] p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[#F1F3F7]">
+                            Actor {idx + 1}
+                          </span>
+                          <span className="font-mono text-[10px] text-[#6E7789]">
+                            Ref {idx + 1} + Voice {idx + 1}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                          {subjectNum && (
+                            <span className="text-[#9BA3B4]">&lt;Subject {subjectNum}&gt;</span>
+                          )}
+                          {binding && (
+                            <span className="text-[#E59F3D]">
+                              &lt;Audio {binding.audioNum}&gt; → &lt;Subject {binding.targetSubjectNum}&gt;
+                            </span>
+                          )}
+                        </div>
+                      </div>
 
-                {batchUrlsOpen && (
-                  <div className="space-y-2 rounded-md border border-[#2C3342] bg-[#12151B] p-3">
-                    <textarea
-                      rows={3}
-                      value={batchUrlsText}
-                      onChange={(e) => setBatchUrlsText(e.target.value)}
-                      placeholder={'Paste one image URL per line to fill open slots:\nhttps://.../char1.png\nhttps://.../char2.jpg'}
-                      className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] text-[#9BA3B4]">
-                        {batchFeedback || `${media.references.filter((r) => !r).length} empty slots available`}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleBatchLoadReferences}
-                        disabled={batchLoading || !batchUrlsText.trim()}
-                        className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] disabled:opacity-45 whitespace-nowrap"
-                      >
-                        {batchLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                        Load URLs
-                      </button>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[136px_minmax(0,1fr)] items-start">
+                        <MediaDropzone
+                          label={`Actor ${idx + 1} image`}
+                          accept="image/*"
+                          kind="image"
+                          compact
+                          value={refFile}
+                          onChange={(next) => handleReferenceChange(idx, next)}
+                        />
+                        <MediaDropzone
+                          label={
+                            binding
+                              ? `Voice ${idx + 1} · <Audio ${binding.audioNum}>`
+                              : `Voice ${idx + 1} (2–15 s)`
+                          }
+                          accept="audio/*"
+                          kind="audio"
+                          value={voiceFile}
+                          onChange={(next) => handleVoiceChange(idx, next)}
+                          hint="Upload voice clip (2–15 s)"
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })}
+              </div>
 
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5">
-                  {media.references.map((refFile, idx) => (
-                    <MediaDropzone
-                      key={`ref-${idx}`}
-                      label={`Ref ${idx + 1}`}
-                      accept="image/*"
-                      kind="image"
-                      compact
-                      value={refFile}
-                      onChange={(next) => handleReferenceChange(idx, next)}
-                    />
-                  ))}
+              {voiceCount > refCount && (
+                <div className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Each voice reference requires a reference image on the backend (currently{' '}
+                    {voiceCount} {voiceCount === 1 ? 'voice' : 'voices'} and {refCount} ref{' '}
+                    {refCount === 1 ? 'image' : 'images'}). Add a matching actor image above.
+                  </span>
                 </div>
-              </div>
+              )}
 
-              <div className="space-y-1.5">
-                <label htmlFor="ref-labels" className="block text-xs font-medium text-[#9BA3B4]">
-                  Who or what is in each reference (comma separated, optional)
-                </label>
-                <input
-                  id="ref-labels"
-                  type="text"
-                  value={params.referenceLabels}
-                  onChange={(e) => onParamsChange({ referenceLabels: e.target.value })}
-                  placeholder="the woman in red, the robot dog, the old castle"
-                  className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
-                />
-              </div>
-
-              <div className="space-y-3">
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  {media.voices.map((voiceFile, idx) => {
-                    const binding = voiceBindings.voiceSlotToBinding.get(idx);
-                    const slotLabel = binding
-                      ? `Voice ${idx + 1} · <Audio ${binding.audioNum}> → <Subject ${binding.targetSubjectNum}>`
-                      : `Voice ${idx + 1} (2–15 s)`;
-                    return (
-                      <MediaDropzone
-                        key={`voice-${idx}`}
-                        label={slotLabel}
-                        accept="audio/*"
-                        kind="audio"
-                        value={voiceFile}
-                        onChange={(next) => handleVoiceChange(idx, next)}
-                        hint="Upload audio clip"
-                      />
-                    );
-                  })}
+              {voiceCount > 1 && (
+                <div className="flex items-start gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FDE68A]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Backend note: <span className="font-mono">run_h3.py</span> currently sends{' '}
+                    <span className="font-mono">audio_prompt_type=&quot;A&quot;</span>, which causes
+                    MiniMax H3 to ignore Voice 2 &amp; 3 (<span className="font-mono">audio_guide2</span>/
+                    <span className="font-mono">3</span>). In{' '}
+                    <span className="font-mono">run_h3.py</span>, set{' '}
+                    <span className="font-mono">
+                      audio_prompt_type=&quot;&quot;.join(t for t, _ in zip(&quot;ABD&quot;, voice_paths))
+                    </span>{' '}
+                    so <span className="font-mono">&quot;AB&quot;</span> /{' '}
+                    <span className="font-mono">&quot;ABD&quot;</span> enables all voices.
+                  </span>
                 </div>
-
-                {voiceCount > refCount && (
-                  <div className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      Each voice reference requires a reference image on the backend (currently{' '}
-                      {voiceCount} {voiceCount === 1 ? 'voice' : 'voices'} and {refCount} ref{' '}
-                      {refCount === 1 ? 'image' : 'images'}). Add a matching Ref image above.
-                    </span>
-                  </div>
-                )}
-
-                {voiceCount > 1 && (
-                  <div className="flex items-start gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FDE68A]">
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      Backend note: <span className="font-mono">run_h3.py</span> currently sends{' '}
-                      <span className="font-mono">audio_prompt_type=&quot;A&quot;</span>, which causes
-                      MiniMax H3 to ignore Voice 2 &amp; 3 (<span className="font-mono">audio_guide2</span>/
-                      <span className="font-mono">3</span>). In{' '}
-                      <span className="font-mono">run_h3.py</span>, set{' '}
-                      <span className="font-mono">
-                        audio_prompt_type=&quot;&quot;.join(t for t, _ in zip(&quot;ABD&quot;, voice_paths))
-                      </span>{' '}
-                      so <span className="font-mono">&quot;AB&quot;</span> /{' '}
-                      <span className="font-mono">&quot;ABD&quot;</span> enables all voices.
-                    </span>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
           )}
         </section>
 
-        {/* Section 5: LoRAs */}
+        {/* Section 5: Other References (Image only: costumes, sets, props) */}
+        <section className="py-4">
+          <button
+            type="button"
+            onClick={() => setOtherRefsOpen((v) => !v)}
+            className="flex w-full items-center justify-between py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D] rounded-sm"
+            aria-expanded={otherRefsOpen}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {otherRefsOpen ? (
+                <ChevronDown className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#6E7789]" aria-hidden="true" />
+              )}
+              <span className="text-sm font-semibold text-[#F1F3F7]">Other References</span>
+              <span className="rounded-sm border border-[#2C3342] bg-[#12151B] px-1.5 py-0.5 font-mono text-[10px] text-[#9BA3B4]">
+                Image
+              </span>
+              <span className="text-xs font-mono tabular-nums text-[#6E7789]">
+                {otherRefsCount > 0
+                  ? `${otherRefsCount}/6 images`
+                  : 'Costumes, sets, props (up to 6 images)'}
+              </span>
+            </div>
+          </button>
+
+          {otherRefsOpen && (
+            <div className="mt-4 space-y-4 pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-[#6E7789]">
+                  Image-only references for costumes, sets, locations, objects, or props.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchUrlsOpen((v) => !v);
+                    setBatchFeedback(null);
+                  }}
+                  className={`flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    batchUrlsOpen ? 'text-[#E59F3D]' : 'text-[#9BA3B4] hover:text-[#F1F3F7]'
+                  }`}
+                >
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Paste multiple URLs
+                </button>
+              </div>
+
+              {batchUrlsOpen && (
+                <div className="space-y-2 rounded-md border border-[#2C3342] bg-[#12151B] p-3">
+                  <textarea
+                    rows={3}
+                    value={batchUrlsText}
+                    onChange={(e) => setBatchUrlsText(e.target.value)}
+                    placeholder={
+                      'Paste one image URL per line to fill open Other Reference slots (Ref 4–9):\nhttps://.../costume.png\nhttps://.../prop.jpg'
+                    }
+                    className="w-full resize-y rounded-sm border border-[#2C3342] bg-[#0B0D10] px-2.5 py-2 font-mono text-xs text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#9BA3B4]">
+                      {batchFeedback ||
+                        `${media.references.slice(3, 9).filter((r) => !r).length} empty Other slots available`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleBatchLoadReferences}
+                      disabled={batchLoading || !batchUrlsText.trim()}
+                      className="flex h-8 items-center gap-1.5 rounded-sm bg-[#E59F3D] px-3 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0AF52] disabled:opacity-45 whitespace-nowrap"
+                    >
+                      {batchLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                      Load URLs
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {sets.length > 0 && (
+                <div className="space-y-2 rounded-md border border-[#222732] bg-[#0E1116] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Layers className="h-3.5 w-3.5 text-[#E59F3D]" aria-hidden="true" />
+                      <span className="text-xs font-semibold text-[#F1F3F7]">
+                        Quick Add Saved Set as Reference
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenSets}
+                      className="text-xs font-medium text-[#E59F3D] hover:text-[#F0AF52] whitespace-nowrap"
+                    >
+                      Manage sets
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {sets.map((setItem) => (
+                      <button
+                        key={`other-set-${setItem.id}`}
+                        type="button"
+                        onClick={() => {
+                          const res = onAddSetToOtherRef(setItem);
+                          setOtherSetFeedback(res);
+                          window.setTimeout(() => setOtherSetFeedback(null), 3200);
+                        }}
+                        title={`Add ${setItem.name} to Other References (Ref 4–9)`}
+                        className="group flex items-center gap-2 rounded-md border border-[#2C3342] bg-[#12151B] p-1.5 pr-3 text-left transition-colors hover:border-[#E59F3D]/70 hover:bg-[#171B23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E59F3D]"
+                      >
+                        <div className="h-7 w-10 shrink-0 overflow-hidden rounded-sm bg-[#07080A] border border-[#222732] flex items-center justify-center">
+                          {setItem.image ? (
+                            <img
+                              src={setItem.image.previewUrl}
+                              alt={setItem.name}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <Layers className="h-3 w-3 text-[#9BA3B4]" aria-hidden="true" />
+                          )}
+                        </div>
+                        <span className="text-xs font-medium text-[#F1F3F7] group-hover:text-[#FDE6B8] truncate max-w-[140px]">
+                          + {setItem.name}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {otherSetFeedback && (
+                    <p
+                      className={`text-xs ${
+                        otherSetFeedback.ok ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                      }`}
+                    >
+                      {otherSetFeedback.message}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                {media.references.slice(3, 9).map((refFile, localIdx) => {
+                  const slotIdx = localIdx + 3;
+                  const subjectNum = voiceBindings.rawRefIdxToSubjectNum.get(slotIdx);
+                  const label = subjectNum
+                    ? `Ref ${slotIdx + 1} · <Subject ${subjectNum}>`
+                    : `Ref ${slotIdx + 1} · Other ${localIdx + 1}`;
+                  return (
+                    <MediaDropzone
+                      key={`other-ref-${slotIdx}`}
+                      label={label}
+                      accept="image/*"
+                      kind="image"
+                      compact
+                      value={refFile}
+                      onChange={(next) => handleReferenceChange(slotIdx, next)}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {(refsOpen || otherRefsOpen || params.referenceLabels.trim().length > 0) && (
+            <div className="mt-3 space-y-1.5 rounded-md border border-[#222732] bg-[#0E1116] p-3">
+              <label htmlFor="ref-labels" className="block text-xs font-medium text-[#9BA3B4]">
+                Who or what is in each reference (comma separated, optional)
+              </label>
+              <input
+                id="ref-labels"
+                type="text"
+                value={params.referenceLabels}
+                onChange={(e) => onParamsChange({ referenceLabels: e.target.value })}
+                placeholder="e.g. Elena (Actor 1), Victorian parlor (Ref 4), leather briefcase (Ref 5)"
+                className="h-10 w-full rounded-md border border-[#2C3342] bg-[#12151B] px-3 text-sm text-[#F1F3F7] placeholder:text-[#555E70] focus:border-[#E59F3D] focus:outline-none focus:ring-1 focus:ring-[#E59F3D]"
+              />
+              <p className="text-[11px] text-[#6E7789]">
+                Labels map in order across active Actor and Other reference images (&lt;Subject 1&gt;,
+                &lt;Subject 2&gt;, …).
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Section 6: LoRAs */}
         <section className="py-4">
           <button
             type="button"

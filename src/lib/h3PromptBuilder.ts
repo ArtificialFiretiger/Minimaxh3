@@ -181,6 +181,7 @@ export interface ResolvedCastVoiceBindings {
   nRefs: number;
   nVoices: number;
   audioBindings: AudioBindingInfo[];
+  rawRefIdxToSubjectNum: Map<number, number>;
   subjectNumToAudioNum: Map<number, number>;
   voiceSlotToBinding: Map<number, AudioBindingInfo>;
 }
@@ -264,6 +265,7 @@ export function resolveCastAndVoiceBindings(
     nRefs,
     nVoices,
     audioBindings,
+    rawRefIdxToSubjectNum,
     subjectNumToAudioNum,
     voiceSlotToBinding,
   };

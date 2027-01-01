@@ -1870,7 +1870,7 @@ export default function App() {
         if (pairedSlot === undefined) {
           return {
             ok: false,
-            message: 'Ref 1–3 slots are already occupied. Clear one of Ref 1–3 to attach a paired image + voice.',
+            message: 'Actor slots (Ref 1–3) are already occupied. Clear one of Ref 1–3 to attach a paired image + voice.',
           };
         }
 
@@ -2008,6 +2008,25 @@ export default function App() {
       return { ok: true, message: msg };
     },
     [appendLog]
+  );
+
+  const handleAddSetToOtherRef = useCallback(
+    (setItem: SetProfile): { ok: boolean; message: string } => {
+      if (!setItem.image) {
+        return { ok: false, message: `${setItem.name} has no image attached.` };
+      }
+      const emptyOtherSlot = [3, 4, 5, 6, 7, 8].find((i) => media.references[i] === null);
+      if (emptyOtherSlot === undefined) {
+        return { ok: false, message: 'All 6 Other Reference slots (Ref 4–9) are full.' };
+      }
+      const nextRefs = [...media.references];
+      nextRefs[emptyOtherSlot] = cloneLocalMedia(setItem.image)!;
+      setMedia((prev) => ({ ...prev, references: nextRefs }));
+      const msg = `Added set "${setItem.name}" to Other References (Ref ${emptyOtherSlot + 1}).`;
+      appendLog('system', msg);
+      return { ok: true, message: msg };
+    },
+    [media.references, appendLog]
   );
 
   const handleSnapshotStartFrame = useCallback(
@@ -2440,6 +2459,7 @@ export default function App() {
                 onApplyCharacter={handleApplyCharacter}
                 onOpenCharacters={() => setActiveTab('characters')}
                 onApplySet={handleApplySet}
+                onAddSetToOtherRef={handleAddSetToOtherRef}
                 onOpenSets={() => setActiveTab('sets')}
                 onReset={handleReset}
                 onSubmit={handleSubmit}
