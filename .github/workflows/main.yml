@@ -21,6 +21,10 @@ jobs:
       - name: Build Vite
         run: npm run build
 
+      - name: Copy meta
+        run: |
+          cp metadata.json ./dist
+
       - name: Verify build
         run: |
           ls -la dist
